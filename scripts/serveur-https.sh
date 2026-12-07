@@ -37,7 +37,16 @@ def version_fichiers():
 PERSONNALITE = os.path.abspath("assets/personnalite.txt")
 historique = []  # échanges (question, réponse), gardés en mémoire tant que le serveur tourne
 MAX_ECHANGES = 10
-etat = {"id": 0, "reponse": ""}  # dernière réponse d'ARCH, lue par la page VR
+etat = {"id": 0, "reponse": "", "voix": False}  # dernière réponse d'ARCH, lue par la page VR
+VOIX = "Shelley (Français (France))"  # voix de la commande say
+FICHIER_VOIX = os.path.join(tempfile.gettempdir(), "arch-voix.wav")
+
+def generer_voix(texte):
+    """Transforme le texte en fichier audio WAV avec la commande say (macOS)."""
+    subprocess.run(
+        ["say", "-v", VOIX, "-o", FICHIER_VOIX, "--data-format=LEI16@22050", "-f", "-"],
+        input=texte, text=True, check=True, timeout=30,
+    )
 
 def demander_a_claude(question):
     """Envoie la question à `claude -p` (abonnement, sans outils) avec la personnalité d'ARCH."""
@@ -66,7 +75,13 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 raise ValueError("message vide")
             etat["id"] += 1
             etat["reponse"] = "…"  # ARCH réfléchit
+            etat["voix"] = False
             reponse = demander_a_claude(question)
+            try:
+                generer_voix(reponse)
+                etat["voix"] = True
+            except Exception:
+                pass  # sans voix, la réponse reste affichée en texte
             etat["reponse"] = reponse
             corps, code = {"reponse": reponse}, 200
         except Exception as e:
@@ -84,6 +99,18 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             donnees = json.dumps(etat, ensure_ascii=False).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(donnees)))
+            self.end_headers()
+            self.wfile.write(donnees)
+        elif self.path.split("?")[0] == "/voix":
+            try:
+                with open(FICHIER_VOIX, "rb") as f:
+                    donnees = f.read()
+            except FileNotFoundError:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/wav")
             self.send_header("Content-Length", str(len(donnees)))
             self.end_headers()
             self.wfile.write(donnees)
