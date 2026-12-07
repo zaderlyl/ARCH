@@ -82,9 +82,114 @@ const boutonQuitter = new THREE.Mesh(
 boutonQuitter.position.set(0, 1.2, -1.5);
 scene.add(boutonQuitter);
 
-// --- Manettes : rayon visible, la gâchette sur le bouton termine la session VR ---
+// --- Barre de saisie et clavier AZERTY (avec accents) ---
+let saisie = ""; // texte tapé en VR
+const manettes = [];
+
+const canvasBarre = document.createElement("canvas");
+canvasBarre.width = 1200;
+canvasBarre.height = 120;
+const ctxBarre = canvasBarre.getContext("2d");
+const textureBarre = new THREE.CanvasTexture(canvasBarre);
+textureBarre.colorSpace = THREE.SRGBColorSpace;
+const barreSaisie = new THREE.Mesh(
+  new THREE.PlaneGeometry(1.2, 0.12),
+  new THREE.MeshBasicMaterial({ map: textureBarre, transparent: true })
+);
+barreSaisie.position.set(0, 1.05, -1.5);
+scene.add(barreSaisie);
+
+function dessinerBarre() {
+  ctxBarre.clearRect(0, 0, 1200, 120);
+  ctxBarre.fillStyle = "#ffffff";
+  ctxBarre.beginPath();
+  ctxBarre.roundRect(4, 4, 1192, 112, 24);
+  ctxBarre.fill();
+  ctxBarre.font = "56px sans-serif";
+  ctxBarre.textBaseline = "middle";
+  ctxBarre.textAlign = "left";
+  if (saisie) {
+    ctxBarre.fillStyle = "#1a1a2e";
+    let visible = saisie;
+    while (ctxBarre.measureText(visible + "|").width > 1120 && visible.length > 1) visible = visible.slice(1);
+    ctxBarre.fillText(visible + "|", 40, 64);
+  } else {
+    ctxBarre.fillStyle = "#999999";
+    ctxBarre.fillText("Écris ton message…", 40, 64);
+  }
+  textureBarre.needsUpdate = true;
+}
+dessinerBarre();
+
+// Disposition : 4 rangées de 10 touches, puis espace + envoyer (touche = 120 × 100 px)
+const touches = [];
+["azertyuiop", "qsdfghjklm", "wxcvbnéèêà"].forEach((rangee, r) => {
+  [...rangee].forEach((c, i) => touches.push({ label: c, type: "car", valeur: c, x: i * 120, y: r * 100, w: 120, h: 100 }));
+});
+[..."ùçîô',.?!"].forEach((c, i) => touches.push({ label: c, type: "car", valeur: c, x: i * 120, y: 300, w: 120, h: 100 }));
+touches.push({ label: "⌫", type: "effacer", x: 1080, y: 300, w: 120, h: 100 });
+touches.push({ label: "Espace", type: "car", valeur: " ", x: 0, y: 400, w: 720, h: 100 });
+touches.push({ label: "Envoyer", type: "envoyer", x: 720, y: 400, w: 480, h: 100 });
+
+const canvasClavier = document.createElement("canvas");
+canvasClavier.width = 1200;
+canvasClavier.height = 500;
+const ctxClavier = canvasClavier.getContext("2d");
+const textureClavier = new THREE.CanvasTexture(canvasClavier);
+textureClavier.colorSpace = THREE.SRGBColorSpace;
+const clavier = new THREE.Mesh(
+  new THREE.PlaneGeometry(1.2, 0.5),
+  new THREE.MeshBasicMaterial({ map: textureClavier, transparent: true })
+);
+clavier.position.set(0, 0.69, -1.5);
+scene.add(clavier);
+
+let toucheSurvolee = null;
+function dessinerClavier() {
+  ctxClavier.clearRect(0, 0, 1200, 500);
+  ctxClavier.font = "bold 48px sans-serif";
+  ctxClavier.textAlign = "center";
+  ctxClavier.textBaseline = "middle";
+  for (const t of touches) {
+    const couleurs = { car: "#3a3a66", effacer: "#8b2e3a", envoyer: "#2e7d4f" };
+    ctxClavier.fillStyle = t === toucheSurvolee ? "#8c8cff" : couleurs[t.type];
+    ctxClavier.beginPath();
+    ctxClavier.roundRect(t.x + 5, t.y + 5, t.w - 10, t.h - 10, 14);
+    ctxClavier.fill();
+    ctxClavier.fillStyle = "#ffffff";
+    ctxClavier.fillText(t.label, t.x + t.w / 2, t.y + t.h / 2 + 2);
+  }
+  textureClavier.needsUpdate = true;
+}
+dessinerClavier();
+
+// Touche visée par une manette (ou null)
+function toucheVisee(manette) {
+  pointerDepuis(manette);
+  const impact = raycaster.intersectObject(clavier)[0];
+  if (!impact) return null;
+  const x = impact.uv.x * 1200;
+  const y = (1 - impact.uv.y) * 500;
+  return touches.find((t) => x >= t.x && x < t.x + t.w && y >= t.y && y < t.y + t.h) ?? null;
+}
+
+function appuyerTouche(t) {
+  if (t.type === "car") saisie += t.valeur;
+  else if (t.type === "effacer") saisie = saisie.slice(0, -1);
+  // « envoyer » : branché à l'étape suivante
+  dessinerBarre();
+}
+
+// --- Manettes : rayon visible, la gâchette appuie sur une touche ou sur « Quitter » ---
 const raycaster = new THREE.Raycaster();
 const matriceManette = new THREE.Matrix4();
+
+// Oriente le rayon de visée dans la direction de la manette
+function pointerDepuis(manette) {
+  matriceManette.identity().extractRotation(manette.matrixWorld);
+  raycaster.ray.origin.setFromMatrixPosition(manette.matrixWorld);
+  raycaster.ray.direction.set(0, 0, -1).applyMatrix4(matriceManette);
+}
 
 for (let i = 0; i < 2; i++) {
   const manette = renderer.xr.getController(i);
@@ -95,74 +200,29 @@ for (let i = 0; i < 2; i++) {
     )
   );
   manette.addEventListener("selectstart", () => {
-    matriceManette.identity().extractRotation(manette.matrixWorld);
-    raycaster.ray.origin.setFromMatrixPosition(manette.matrixWorld);
-    raycaster.ray.direction.set(0, 0, -1).applyMatrix4(matriceManette);
+    const touche = toucheVisee(manette);
+    if (touche) {
+      appuyerTouche(touche);
+      return;
+    }
+    pointerDepuis(manette);
     if (raycaster.intersectObject(boutonQuitter).length > 0) {
       renderer.xr.getSession()?.end();
     }
   });
   scene.add(manette);
+  manettes.push(manette);
 }
-
-// --- Réponse d'ARCH : panneau de texte au-dessus du visage ---
-const canvasTexte = document.createElement("canvas");
-canvasTexte.width = 1024;
-canvasTexte.height = 320;
-const ctxTexte = canvasTexte.getContext("2d");
-const textureTexte = new THREE.CanvasTexture(canvasTexte);
-textureTexte.colorSpace = THREE.SRGBColorSpace;
-
-const panneauTexte = new THREE.Mesh(
-  new THREE.PlaneGeometry(1.2, 0.375),
-  new THREE.MeshBasicMaterial({ map: textureTexte, transparent: true })
-);
-panneauTexte.position.set(0, 2.1, -1.5);
-scene.add(panneauTexte);
-
-// Écrit un texte dans le panneau, avec retour à la ligne automatique
-function afficherTexte(texte) {
-  ctxTexte.clearRect(0, 0, 1024, 320);
-  ctxTexte.fillStyle = "rgba(47, 47, 85, 0.9)";
-  ctxTexte.beginPath();
-  ctxTexte.roundRect(4, 4, 1016, 312, 30);
-  ctxTexte.fill();
-  ctxTexte.fillStyle = "#ffffff";
-  ctxTexte.font = "40px sans-serif";
-  ctxTexte.textBaseline = "top";
-  const lignes = [];
-  let ligne = "";
-  for (const mot of texte.split(" ")) {
-    const essai = ligne ? `${ligne} ${mot}` : mot;
-    if (ctxTexte.measureText(essai).width > 940 && ligne) {
-      lignes.push(ligne);
-      ligne = mot;
-    } else {
-      ligne = essai;
-    }
-  }
-  lignes.push(ligne);
-  lignes.slice(0, 5).forEach((l, i) => ctxTexte.fillText(l, 40, 30 + i * 52));
-  textureTexte.needsUpdate = true;
-}
-afficherTexte("Écris-moi depuis le Mac !");
-
-// Interroge le serveur chaque seconde : on redessine seulement si la réponse a changé
-let derniereReponse = null;
-setInterval(async () => {
-  try {
-    const { reponse } = await (await fetch("/derniere", { cache: "no-store" })).json();
-    if (reponse && reponse !== derniereReponse) {
-      derniereReponse = reponse;
-      afficherTexte(reponse);
-    }
-  } catch (e) {
-    // serveur indisponible : on réessaie au prochain tour
-  }
-}, 1000);
 
 // --- Boucle de rendu (setAnimationLoop est requis pour la VR) ---
 renderer.setAnimationLoop(() => {
+  // Surbrillance de la touche visée
+  let survol = null;
+  for (const m of manettes) survol = survol ?? toucheVisee(m);
+  if (survol !== toucheSurvolee) {
+    toucheSurvolee = survol;
+    dessinerClavier();
+  }
   renderer.render(scene, camera);
 });
 
