@@ -32,17 +32,34 @@ sol.rotation.x = -Math.PI / 2;
 scene.add(sol);
 scene.add(new THREE.GridHelper(10, 20, 0x5555aa, 0x333355));
 
-// --- Repères pour sentir l'échelle (à retirer plus tard) ---
-const repere = new THREE.Mesh(
-  new THREE.BoxGeometry(0.4, 0.4, 0.4),
-  new THREE.MeshStandardMaterial({ color: 0xffb347 })
+// --- Avatar : SVG dessiné sur un canvas, utilisé comme texture d'un panneau ---
+const canvasAvatar = document.createElement("canvas");
+canvasAvatar.width = canvasAvatar.height = 512;
+const ctxAvatar = canvasAvatar.getContext("2d");
+const textureAvatar = new THREE.CanvasTexture(canvasAvatar);
+textureAvatar.colorSpace = THREE.SRGBColorSpace;
+
+const panneauAvatar = new THREE.Mesh(
+  new THREE.PlaneGeometry(0.6, 0.6),
+  new THREE.MeshBasicMaterial({ map: textureAvatar, transparent: true })
 );
-repere.position.set(0, 1.2, -2);
-scene.add(repere);
+panneauAvatar.position.set(0, 1.6, -1.5); // à 1,5 m devant, à hauteur des yeux, face au joueur
+scene.add(panneauAvatar);
+
+// Redessine le SVG sur le canvas puis met la texture à jour
+function dessinerAvatar(url) {
+  const image = new Image();
+  image.onload = () => {
+    ctxAvatar.clearRect(0, 0, 512, 512);
+    ctxAvatar.drawImage(image, 0, 0, 512, 512);
+    textureAvatar.needsUpdate = true;
+  };
+  image.src = url;
+}
+dessinerAvatar("../assets/avatar.svg");
 
 // --- Boucle de rendu (setAnimationLoop est requis pour la VR) ---
 renderer.setAnimationLoop(() => {
-  repere.rotation.y += 0.01;
   renderer.render(scene, camera);
 });
 

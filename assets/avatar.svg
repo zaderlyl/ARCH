@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <!-- Visage minimaliste : fond rond, deux yeux, une bouche -->
+  <circle cx="256" cy="256" r="240" fill="#2f2f55" stroke="#8c8cff" stroke-width="8"/>
+  <circle cx="186" cy="215" r="28" fill="#ffffff"/>
+  <circle cx="326" cy="215" r="28" fill="#ffffff"/>
+  <path d="M176 320 Q256 380 336 320" fill="none" stroke="#ffffff" stroke-width="14" stroke-linecap="round"/>
+</svg>
