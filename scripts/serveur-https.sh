@@ -22,11 +22,39 @@ echo "Sur le PC     : https://localhost:$PORT/src/"
 echo "Sur le Quest  : https://$IP:$PORT/src/  (accepter l'avertissement du certificat)"
 
 python3 - "$CERTS" "$PORT" <<'PY'
-import http.server, ssl, sys
+import http.server, ssl, sys, os
 certs, port = sys.argv[1], int(sys.argv[2])
+
+def version_fichiers():
+    """Date de modification la plus récente dans src/ et assets/ (sert au refresh auto)."""
+    plus_recent = 0
+    for dossier in ("src", "assets"):
+        for racine, _, fichiers in os.walk(dossier):
+            for f in fichiers:
+                plus_recent = max(plus_recent, os.stat(os.path.join(racine, f)).st_mtime_ns)
+    return str(plus_recent)
+
+class Handler(http.server.SimpleHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/__version":
+            corps = version_fichiers().encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(corps)))
+            self.end_headers()
+            self.wfile.write(corps)
+        else:
+            super().do_GET()
+    def end_headers(self):
+        self.send_header("Cache-Control", "no-store")  # toujours la dernière version des fichiers
+        super().end_headers()
+    def log_message(self, *args):
+        pass  # pas de log, le sondage du refresh auto est bavard
+
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 ctx.load_cert_chain(f"{certs}/cert.pem", f"{certs}/key.pem")
-srv = http.server.ThreadingHTTPServer(("0.0.0.0", port), http.server.SimpleHTTPRequestHandler)
+srv = http.server.ThreadingHTTPServer(("0.0.0.0", port), Handler)
 srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
 srv.serve_forever()
 PY
