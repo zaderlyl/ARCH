@@ -63,8 +63,42 @@ def demander_a_claude(question):
     historique.append((question, reponse))
     return reponse
 
+MODELE_WHISPER = os.path.abspath("models/ggml-small.bin")
+
+def transcrire(audio):
+    """Transcrit un enregistrement du navigateur (webm, ogg, wav...) en texte avec whisper.cpp."""
+    with tempfile.TemporaryDirectory() as dossier:
+        entree = os.path.join(dossier, "entree.audio")
+        sortie = os.path.join(dossier, "sortie.wav")
+        with open(entree, "wb") as f:
+            f.write(audio)
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", entree, "-ar", "16000", "-ac", "1", sortie],
+                       check=True, timeout=30)
+        resultat = subprocess.run(
+            ["whisper-cli", "-m", MODELE_WHISPER, "-l", "fr", "-nt", "-np", "--prompt", "ARCH, ", "-f", sortie],
+            capture_output=True, text=True, timeout=60,
+        )
+        if resultat.returncode != 0:
+            raise RuntimeError(resultat.stderr.strip() or "whisper a échoué")
+        return resultat.stdout.strip()
+
+def repondre_json(handler, corps, code):
+    donnees = json.dumps(corps, ensure_ascii=False).encode()
+    handler.send_response(code)
+    handler.send_header("Content-Type", "application/json; charset=utf-8")
+    handler.send_header("Content-Length", str(len(donnees)))
+    handler.end_headers()
+    handler.wfile.write(donnees)
+
 class Handler(http.server.SimpleHTTPRequestHandler):
     def do_POST(self):
+        if self.path == "/ecouter":
+            try:
+                taille = int(self.headers.get("Content-Length", 0))
+                repondre_json(self, {"texte": transcrire(self.rfile.read(taille))}, 200)
+            except Exception as e:
+                repondre_json(self, {"erreur": str(e)}, 500)
+            return
         if self.path != "/demander":
             self.send_error(404)
             return
