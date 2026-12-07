@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ARCH – Saisie</title>
+  <style>
+    body { font-family: sans-serif; background: #1a1a2e; color: #fff; max-width: 700px; margin: 2rem auto; padding: 0 1rem; }
+    #journal { min-height: 300px; margin-bottom: 1rem; }
+    .question { color: #8c8cff; margin-top: 1rem; }
+    .reponse { margin-top: .3rem; }
+    form { display: flex; gap: .5rem; }
+    input { flex: 1; padding: .7rem; font-size: 1rem; border-radius: 8px; border: 0; }
+    button { padding: .7rem 1.2rem; font-size: 1rem; border-radius: 8px; border: 0; background: #8c8cff; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <h1>Parle à ARCH</h1>
+  <div id="journal"></div>
+  <form id="formulaire">
+    <input id="message" autocomplete="off" placeholder="Écris ton message…" autofocus>
+    <button>Envoyer</button>
+  </form>
+  <script src="saisie.js"></script>
+</body>
+</html>

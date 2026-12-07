@@ -37,6 +37,7 @@ def version_fichiers():
 PERSONNALITE = os.path.abspath("assets/personnalite.txt")
 historique = []  # échanges (question, réponse), gardés en mémoire tant que le serveur tourne
 MAX_ECHANGES = 10
+etat = {"id": 0, "reponse": ""}  # dernière réponse d'ARCH, lue par la page VR
 
 def demander_a_claude(question):
     """Envoie la question à `claude -p` (abonnement, sans outils) avec la personnalité d'ARCH."""
@@ -63,8 +64,13 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             question = json.loads(self.rfile.read(taille))["message"].strip()
             if not question:
                 raise ValueError("message vide")
-            corps, code = {"reponse": demander_a_claude(question)}, 200
+            etat["id"] += 1
+            etat["reponse"] = "…"  # ARCH réfléchit
+            reponse = demander_a_claude(question)
+            etat["reponse"] = reponse
+            corps, code = {"reponse": reponse}, 200
         except Exception as e:
+            etat["reponse"] = "Oups, je n'ai pas réussi à répondre."
             corps, code = {"erreur": str(e)}, 500
         donnees = json.dumps(corps, ensure_ascii=False).encode()
         self.send_response(code)
@@ -74,7 +80,14 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.wfile.write(donnees)
 
     def do_GET(self):
-        if self.path == "/__version":
+        if self.path == "/derniere":
+            donnees = json.dumps(etat, ensure_ascii=False).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(donnees)))
+            self.end_headers()
+            self.wfile.write(donnees)
+        elif self.path == "/__version":
             corps = version_fichiers().encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/plain")
