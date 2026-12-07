@@ -276,15 +276,38 @@ function afficherTexte(texte) {
 }
 afficherTexte("Écris-moi depuis le Mac !");
 
-// Interroge le serveur chaque seconde : on redessine seulement si la réponse a changé
-let derniereReponse = null;
+// --- Voix d'ARCH : le navigateur bloque le son tant qu'il n'y a pas eu de geste (clic, gâchette) ---
+const lecteurVoix = new Audio();
+let audioDebloque = false;
+function debloquerAudio() {
+  if (audioDebloque) return;
+  audioDebloque = true;
+  lecteurVoix.src = "data:audio/wav;base64,UklGRnQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YVAAAACAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgA==";
+  lecteurVoix.play().catch(() => { audioDebloque = false; });
+}
+document.addEventListener("click", debloquerAudio);
+renderer.xr.addEventListener("sessionstart", debloquerAudio);
+manettes.forEach((m) => m.addEventListener("selectstart", debloquerAudio));
+
+function jouerVoix(id) {
+  lecteurVoix.src = `/voix?id=${id}`;
+  lecteurVoix.play().catch(() => {});
+}
+
+// Interroge le serveur chaque seconde : on met à jour seulement si la réponse a changé
+let cleReponse = null;
+let premierSondage = true;
 setInterval(async () => {
   try {
-    const { reponse } = await (await fetch("/derniere", { cache: "no-store" })).json();
-    if (reponse && reponse !== derniereReponse) {
-      derniereReponse = reponse;
+    const { id, reponse, voix } = await (await fetch("/derniere", { cache: "no-store" })).json();
+    const cle = `${id}|${reponse}`;
+    if (reponse && cle !== cleReponse) {
+      cleReponse = cle;
       afficherTexte(reponse);
+      // pas de lecture de l'ancienne réponse au chargement de la page
+      if (voix && !premierSondage) jouerVoix(id);
     }
+    premierSondage = false;
   } catch (e) {
     // serveur indisponible : on réessaie au prochain tour
   }
