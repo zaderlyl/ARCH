@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import { VRButton } from "three/addons/webxr/VRButton.js";
+import { creerEcoute, extraireRequete } from "./micro.js";
 
 // --- Scène, caméra, rendu ---
 const scene = new THREE.Scene();
@@ -63,17 +64,24 @@ const canvasBouton = document.createElement("canvas");
 canvasBouton.width = 400;
 canvasBouton.height = 140;
 const ctxBouton = canvasBouton.getContext("2d");
-ctxBouton.fillStyle = "#8b2e3a";
-ctxBouton.beginPath();
-ctxBouton.roundRect(4, 4, 392, 132, 30);
-ctxBouton.fill();
-ctxBouton.fillStyle = "#ffffff";
-ctxBouton.font = "bold 64px sans-serif";
-ctxBouton.textAlign = "center";
-ctxBouton.textBaseline = "middle";
-ctxBouton.fillText("Quitter", 200, 74);
 const textureBouton = new THREE.CanvasTexture(canvasBouton);
 textureBouton.colorSpace = THREE.SRGBColorSpace;
+
+// Dessine le bouton ; plus clair quand une manette le vise
+function dessinerBouton(survole) {
+  ctxBouton.clearRect(0, 0, 400, 140);
+  ctxBouton.fillStyle = survole ? "#d9485c" : "#8b2e3a";
+  ctxBouton.beginPath();
+  ctxBouton.roundRect(4, 4, 392, 132, 30);
+  ctxBouton.fill();
+  ctxBouton.fillStyle = "#ffffff";
+  ctxBouton.font = "bold 64px sans-serif";
+  ctxBouton.textAlign = "center";
+  ctxBouton.textBaseline = "middle";
+  ctxBouton.fillText("Quitter", 200, 74);
+  textureBouton.needsUpdate = true;
+}
+dessinerBouton(false);
 
 const boutonQuitter = new THREE.Mesh(
   new THREE.PlaneGeometry(0.4, 0.14),
@@ -145,6 +153,7 @@ clavier.position.set(0, 0.69, -1.5);
 scene.add(clavier);
 
 let toucheSurvolee = null;
+let boutonSurvole = false;
 function dessinerClavier() {
   ctxClavier.clearRect(0, 0, 1200, 500);
   ctxClavier.font = "bold 48px sans-serif";
@@ -182,10 +191,14 @@ function appuyerTouche(t) {
 
 // Envoie le texte tapé à ARCH ; la réponse revient par le panneau (sondage de /derniere)
 let enAttente = false;
-async function envoyerSaisie() {
+function envoyerSaisie() {
   const message = saisie.trim();
-  if (!message || enAttente) return;
   saisie = "";
+  envoyerMessage(message);
+}
+
+async function envoyerMessage(message) {
+  if (!message || enAttente) return;
   enAttente = true;
   afficherTexte("…");
   try {
@@ -228,6 +241,8 @@ for (let i = 0; i < 2; i++) {
     pointerDepuis(manette);
     if (raycaster.intersectObject(boutonQuitter).length > 0) {
       renderer.xr.getSession()?.end();
+    } else if (raycaster.intersectObject(boutonMicro).length > 0) {
+      basculerMicro();
     }
   });
   scene.add(manette);
@@ -313,6 +328,73 @@ setInterval(async () => {
   }
 }, 1000);
 
+// --- Écoute mains libres : bouton Micro (interrupteur) et mot d'appel « ARCH » ---
+const canvasMicro = document.createElement("canvas");
+canvasMicro.width = 400;
+canvasMicro.height = 140;
+const ctxMicro = canvasMicro.getContext("2d");
+const textureMicro = new THREE.CanvasTexture(canvasMicro);
+textureMicro.colorSpace = THREE.SRGBColorSpace;
+
+let boutonMicroSurvole = false;
+function dessinerBoutonMicro() {
+  const actif = ecoute.actif;
+  ctxMicro.clearRect(0, 0, 400, 140);
+  ctxMicro.fillStyle = actif ? (boutonMicroSurvole ? "#3fae6e" : "#2e7d4f") : (boutonMicroSurvole ? "#777777" : "#555555");
+  ctxMicro.beginPath();
+  ctxMicro.roundRect(4, 4, 392, 132, 30);
+  ctxMicro.fill();
+  ctxMicro.fillStyle = "#ffffff";
+  ctxMicro.font = "bold 56px sans-serif";
+  ctxMicro.textAlign = "center";
+  ctxMicro.textBaseline = "middle";
+  ctxMicro.fillText(actif ? "Micro : ON" : "Micro : OFF", 200, 74);
+  textureMicro.needsUpdate = true;
+}
+
+const boutonMicro = new THREE.Mesh(
+  new THREE.PlaneGeometry(0.4, 0.14),
+  new THREE.MeshBasicMaterial({ map: textureMicro, transparent: true })
+);
+boutonMicro.position.set(0.45, 1.2, -1.5);
+scene.add(boutonMicro);
+
+// Une phrase entendue : on la transcrit sur le Mac, puis on ne garde que celles qui commencent par « ARCH »
+async function traiterPhrase(wav) {
+  try {
+    const res = await fetch("/ecouter", { method: "POST", body: wav });
+    const { texte, erreur } = await res.json();
+    if (erreur) throw new Error(erreur);
+    if (!texte) return;
+    const requete = extraireRequete(texte);
+    console.log("Entendu :", texte, "=>", requete);
+    if (requete === null) return; // pas adressé à ARCH
+    if (requete === "") afficherTexte("Oui ?");
+    else envoyerMessage(requete);
+  } catch (e) {
+    afficherTexte("Oups, je n'ai pas réussi à t'entendre.");
+  }
+}
+
+const ecoute = creerEcoute({ onPhrase: traiterPhrase, onEtat: dessinerBoutonMicro });
+dessinerBoutonMicro();
+
+async function basculerMicro() {
+  if (ecoute.actif) {
+    ecoute.arreter();
+    return;
+  }
+  try {
+    await ecoute.demarrer();
+  } catch (e) {
+    afficherTexte("Micro indisponible : " + e.name);
+  }
+}
+
+// Le micro est coupé pendant qu'ARCH parle, pour qu'il ne s'entende pas lui-même
+lecteurVoix.addEventListener("play", () => ecoute.suspendre(true));
+["ended", "pause", "error"].forEach((evt) => lecteurVoix.addEventListener(evt, () => ecoute.suspendre(false)));
+
 // --- Boucle de rendu (setAnimationLoop est requis pour la VR) ---
 renderer.setAnimationLoop(() => {
   // Surbrillance de la touche visée
@@ -321,6 +403,24 @@ renderer.setAnimationLoop(() => {
   if (survol !== toucheSurvolee) {
     toucheSurvolee = survol;
     dessinerClavier();
+  }
+  // Surbrillance du bouton Quitter
+  const boutonVise = manettes.some((m) => {
+    pointerDepuis(m);
+    return raycaster.intersectObject(boutonQuitter).length > 0;
+  });
+  if (boutonVise !== boutonSurvole) {
+    boutonSurvole = boutonVise;
+    dessinerBouton(boutonVise);
+  }
+  // Surbrillance du bouton Micro
+  const microVise = manettes.some((m) => {
+    pointerDepuis(m);
+    return raycaster.intersectObject(boutonMicro).length > 0;
+  });
+  if (microVise !== boutonMicroSurvole) {
+    boutonMicroSurvole = microVise;
+    dessinerBoutonMicro();
   }
   renderer.render(scene, camera);
 });
