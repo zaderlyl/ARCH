@@ -176,8 +176,28 @@ function toucheVisee(manette) {
 function appuyerTouche(t) {
   if (t.type === "car") saisie += t.valeur;
   else if (t.type === "effacer") saisie = saisie.slice(0, -1);
-  // « envoyer » : branché à l'étape suivante
+  else if (t.type === "envoyer") envoyerSaisie();
   dessinerBarre();
+}
+
+// Envoie le texte tapé à ARCH ; la réponse revient par le panneau (sondage de /derniere)
+let enAttente = false;
+async function envoyerSaisie() {
+  const message = saisie.trim();
+  if (!message || enAttente) return;
+  saisie = "";
+  enAttente = true;
+  afficherTexte("…");
+  try {
+    await fetch("/demander", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message }),
+    });
+  } catch (e) {
+    afficherTexte("Oups, le serveur ne répond pas.");
+  }
+  enAttente = false;
 }
 
 // --- Manettes : rayon visible, la gâchette appuie sur une touche ou sur « Quitter » ---
