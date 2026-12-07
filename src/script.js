@@ -234,6 +234,62 @@ for (let i = 0; i < 2; i++) {
   manettes.push(manette);
 }
 
+// --- Réponse d'ARCH : panneau de texte au-dessus du visage ---
+const canvasTexte = document.createElement("canvas");
+canvasTexte.width = 1024;
+canvasTexte.height = 320;
+const ctxTexte = canvasTexte.getContext("2d");
+const textureTexte = new THREE.CanvasTexture(canvasTexte);
+textureTexte.colorSpace = THREE.SRGBColorSpace;
+
+const panneauTexte = new THREE.Mesh(
+  new THREE.PlaneGeometry(1.2, 0.375),
+  new THREE.MeshBasicMaterial({ map: textureTexte, transparent: true })
+);
+panneauTexte.position.set(0, 2.1, -1.5);
+scene.add(panneauTexte);
+
+// Écrit un texte dans le panneau, avec retour à la ligne automatique
+function afficherTexte(texte) {
+  ctxTexte.clearRect(0, 0, 1024, 320);
+  ctxTexte.fillStyle = "rgba(47, 47, 85, 0.9)";
+  ctxTexte.beginPath();
+  ctxTexte.roundRect(4, 4, 1016, 312, 30);
+  ctxTexte.fill();
+  ctxTexte.fillStyle = "#ffffff";
+  ctxTexte.font = "40px sans-serif";
+  ctxTexte.textBaseline = "top";
+  const lignes = [];
+  let ligne = "";
+  for (const mot of texte.split(" ")) {
+    const essai = ligne ? `${ligne} ${mot}` : mot;
+    if (ctxTexte.measureText(essai).width > 940 && ligne) {
+      lignes.push(ligne);
+      ligne = mot;
+    } else {
+      ligne = essai;
+    }
+  }
+  lignes.push(ligne);
+  lignes.slice(0, 5).forEach((l, i) => ctxTexte.fillText(l, 40, 30 + i * 52));
+  textureTexte.needsUpdate = true;
+}
+afficherTexte("Écris-moi depuis le Mac !");
+
+// Interroge le serveur chaque seconde : on redessine seulement si la réponse a changé
+let derniereReponse = null;
+setInterval(async () => {
+  try {
+    const { reponse } = await (await fetch("/derniere", { cache: "no-store" })).json();
+    if (reponse && reponse !== derniereReponse) {
+      derniereReponse = reponse;
+      afficherTexte(reponse);
+    }
+  } catch (e) {
+    // serveur indisponible : on réessaie au prochain tour
+  }
+}, 1000);
+
 // --- Boucle de rendu (setAnimationLoop est requis pour la VR) ---
 renderer.setAnimationLoop(() => {
   // Surbrillance de la touche visée
