@@ -528,46 +528,149 @@ new FBXLoader().load("../assets/modeles/robot.fbx", (modele) => {
   jouerAnimation("Idle");
 }, undefined, (erreur) => console.log("Erreur chargement robot :", erreur?.message ?? erreur));
 
-// Hauteur du sol sous un point : rayon vers le bas sur le maillage (hors plafond)
-const rayonSol = new THREE.Raycaster();
-function hauteurSol(x, z, yDepart) {
-  const cibles = [...piece.values()].filter((o) => o.userData.label !== "ceiling");
+// --- Promenade d'ARCH sur le sol détecté ---
+const VITESSE_MARCHE = 0.5; // mètres par seconde
+const MARCHE_MAX = 0.45; // plus haute marche franchissable (m)
+const raycasterSol = new THREE.Raycaster();
+const raycasterObstacle = new THREE.Raycaster();
+
+function surfaces(filtre) {
+  const liste = [...piece.values()].filter(filtre);
+  liste.forEach((o) => o.updateMatrixWorld(true));
+  return liste;
+}
+
+// Hauteur du sol sous un point : rayon vers le bas depuis yDepart (le plafond est ignoré)
+function hauteurSol(x, z, yDepart, seulementSol = false) {
+  let cibles = surfaces((o) => o.userData.label !== "ceiling");
+  if (seulementSol) {
+    const sols = cibles.filter((o) => o.userData.label === "floor");
+    if (sols.length) cibles = sols;
+  }
   if (cibles.length === 0) return null;
-  cibles.forEach((o) => o.updateMatrixWorld(true));
-  rayonSol.set(new THREE.Vector3(x, yDepart, z), new THREE.Vector3(0, -1, 0));
-  const sols = cibles.filter((o) => o.userData.label === "floor");
-  const touches = rayonSol.intersectObjects(sols.length ? sols : cibles, false);
+  raycasterSol.set(new THREE.Vector3(x, yDepart, z), new THREE.Vector3(0, -1, 0));
+  const touches = raycasterSol.intersectObjects(cibles, false);
   return touches.length ? touches[0].point.y : null;
+}
+
+// Vrai si un mur ou un meuble barre la route juste devant (marches exclues : le sol est ignoré)
+function obstacleDevant(x, y, z, dirX, dirZ, distance) {
+  const cibles = surfaces((o) => o.userData.label !== "floor" && o.userData.label !== "ceiling");
+  if (cibles.length === 0) return false;
+  raycasterObstacle.set(new THREE.Vector3(x, y + 0.3, z), new THREE.Vector3(dirX, 0, dirZ));
+  raycasterObstacle.far = distance;
+  return raycasterObstacle.intersectObjects(cibles, false).length > 0;
 }
 
 const horloge = new THREE.Clock();
 let archPlace = false;
-let derniereHauteur = 0;
-function majArch(temps) {
+let etatArch = "attente"; // attente | marche
+let finAttente = 0;
+let cibleArch = null; // { x, z }
+let hauteurCible = 0;
+let dernierControle = 0;
+
+function angleVers(actuel, voulu, vitesse) {
+  let ecart = ((voulu - actuel + Math.PI) % (2 * Math.PI)) - Math.PI;
+  if (ecart < -Math.PI) ecart += 2 * Math.PI;
+  return actuel + ecart * Math.min(1, vitesse);
+}
+
+// Choisit un point du sol à 1-2,5 m d'ARCH, à 0,8-3,5 m de toi, sans trop de dénivelé
+function choisirCible(tete) {
+  for (let i = 0; i < 10; i++) {
+    const angle = Math.random() * Math.PI * 2;
+    const rayon = 1 + Math.random() * 1.5;
+    const x = arch.position.x + Math.sin(angle) * rayon;
+    const z = arch.position.z + Math.cos(angle) * rayon;
+    const distanceJoueur = Math.hypot(x - tete.x, z - tete.z);
+    if (distanceJoueur < 0.8 || distanceJoueur > 3.5) continue;
+    const y = hauteurSol(x, z, arch.position.y + 1);
+    if (y === null || Math.abs(y - arch.position.y) > 1) continue;
+    return { x, z };
+  }
+  return null;
+}
+
+function majArch(temps, dt) {
   const tete = renderer.xr.isPresenting ? renderer.xr.getCamera().position : camera.position;
-  // Au début de la session : ARCH apparaît à 2 m devant toi, dans le monde placé devant la tête
-  if (renderer.xr.isPresenting && !archPlace && !aPlacer) {
+  mixeur?.update(dt);
+  if (!renderer.xr.isPresenting) {
+    archPlace = false;
+    return;
+  }
+  // Au début de la session : ARCH apparaît à 2 m devant toi, sur le sol
+  if (!archPlace && !aPlacer) {
     const devant = monde.localToWorld(new THREE.Vector3(0, 0, -2));
-    arch.position.x = devant.x;
-    arch.position.z = devant.z;
+    const y = hauteurSol(devant.x, devant.z, tete.y, true);
+    if (y === null) return; // on attend que le maillage de la pièce arrive
+    arch.position.set(devant.x, y, devant.z);
+    hauteurCible = y;
+    etatArch = "attente";
+    finAttente = temps + 2000;
     archPlace = true;
   }
-  if (!renderer.xr.isPresenting) archPlace = false;
-  // Colle ARCH au sol (recalcul 2 fois par seconde)
-  if (temps - derniereHauteur > 500) {
-    derniereHauteur = temps;
-    const y = hauteurSol(arch.position.x, arch.position.z, tete.y);
-    if (y !== null) arch.position.y = y;
+  if (!archPlace) return;
+
+  const versJoueur = Math.atan2(tete.x - arch.position.x, tete.z - arch.position.z) + DECALAGE_FACE;
+
+  if (etatArch === "attente") {
+    jouerAnimation("Idle");
+    arch.rotation.y = angleVers(arch.rotation.y, versJoueur, 4 * dt);
+    if (temps > finAttente) {
+      cibleArch = choisirCible(tete);
+      if (cibleArch) {
+        etatArch = "marche";
+        console.log("ARCH marche vers", cibleArch.x.toFixed(2), cibleArch.z.toFixed(2));
+      } else {
+        finAttente = temps + 1000;
+      }
+    }
+  } else {
+    const dx = cibleArch.x - arch.position.x;
+    const dz = cibleArch.z - arch.position.z;
+    const distance = Math.hypot(dx, dz);
+    const arrete = (raison) => {
+      console.log("ARCH s'arrête :", raison);
+      etatArch = "attente";
+      finAttente = temps + 1500 + Math.random() * 3000;
+    };
+    if (distance < 0.1) {
+      arrete("arrivé");
+    } else {
+      jouerAnimation("Walking");
+      const dirX = dx / distance;
+      const dirZ = dz / distance;
+      arch.rotation.y = angleVers(arch.rotation.y, Math.atan2(dirX, dirZ) + DECALAGE_FACE, 8 * dt);
+      // Contrôle du terrain devant (10 fois par seconde) : mur, meuble, trou ou marche trop haute
+      if (temps - dernierControle > 100) {
+        dernierControle = temps;
+        const ax = arch.position.x + dirX * 0.2;
+        const az = arch.position.z + dirZ * 0.2;
+        if (obstacleDevant(arch.position.x, arch.position.y, arch.position.z, dirX, dirZ, 0.3)) {
+          arrete("obstacle");
+          return;
+        }
+        const y = hauteurSol(ax, az, arch.position.y + MARCHE_MAX + 0.1);
+        if (y === null || Math.abs(y - arch.position.y) > MARCHE_MAX) {
+          arrete("terrain infranchissable");
+          return;
+        }
+        hauteurCible = y;
+      }
+      const pas = Math.min(VITESSE_MARCHE * dt, distance);
+      arch.position.x += dirX * pas;
+      arch.position.z += dirZ * pas;
+    }
   }
-  // Fait face à toi (tourne seulement autour de l'axe vertical)
-  arch.rotation.y = Math.atan2(tete.x - arch.position.x, tete.z - arch.position.z) + DECALAGE_FACE;
-  mixeur?.update(horloge.getDelta());
+  // La hauteur suit le sol en douceur (montée de marches)
+  arch.position.y += (hauteurCible - arch.position.y) * Math.min(1, 10 * dt);
 }
 
 // --- Boucle de rendu (setAnimationLoop est requis pour la VR) ---
 renderer.setAnimationLoop((temps, frame) => {
   if (frame) majPiece(frame, temps);
-  majArch(temps);
+  majArch(temps, Math.min(horloge.getDelta(), 0.1));
   // Place le monde devant la tête, orienté comme ton regard (une seule fois par session)
   if (aPlacer && renderer.xr.isPresenting) {
     const tete = renderer.xr.getCamera();
