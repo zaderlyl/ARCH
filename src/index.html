@@ -5,12 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ARCH</title>
   <link rel="stylesheet" href="style.css">
-  <!-- Three.js (version fixée) chargé depuis un CDN -->
+  <!-- Three.js 0.160.0 servi en local (le casque n'a pas accès à Internet) -->
   <script type="importmap">
     {
       "imports": {
-        "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
-        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+        "three": "./libs/three.module.js",
+        "three/addons/": "./libs/addons/"
       }
     }
   </script>
