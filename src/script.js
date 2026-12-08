@@ -1,5 +1,4 @@
 import * as THREE from "three";
-import { VRButton } from "three/addons/webxr/VRButton.js";
 import { creerEcoute, extraireRequete } from "./micro.js";
 
 // --- Scène, caméra, rendu ---
@@ -9,14 +8,55 @@ scene.background = new THREE.Color(0x1a1a2e);
 const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.1, 50);
 camera.position.set(0, 1.6, 3); // hauteur des yeux ~1,6 m (hors VR)
 
-const renderer = new THREE.WebGLRenderer({ antialias: true });
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true }); // alpha : laisse voir la pièce réelle (passthrough)
+renderer.setClearColor(0x000000, 0);
 renderer.setPixelRatio(window.devicePixelRatio);
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.xr.enabled = true; // active WebXR
 document.body.appendChild(renderer.domElement);
 
-// Bouton « Enter VR » (affiche aussi si WebXR est indisponible)
-document.body.appendChild(VRButton.createButton(renderer));
+// Bouton « Entrer en réalité mixte » : session immersive-ar (passthrough du Quest)
+const boutonMixte = document.createElement("button");
+boutonMixte.style.cssText = "position:absolute;bottom:20px;left:50%;transform:translateX(-50%);padding:12px 24px;font:16px sans-serif;border:1px solid #fff;border-radius:6px;background:rgba(0,0,0,0.6);color:#fff;cursor:pointer";
+boutonMixte.textContent = "Réalité mixte indisponible";
+document.body.appendChild(boutonMixte);
+
+if (navigator.xr) {
+  navigator.xr.isSessionSupported("immersive-ar").then((ok) => {
+    if (!ok) return;
+    boutonMixte.textContent = "Entrer en réalité mixte";
+    boutonMixte.onclick = async () => {
+      const session = await navigator.xr.requestSession("immersive-ar", {
+        optionalFeatures: ["local-floor"], // l'origine est au sol
+      });
+      renderer.xr.setReferenceSpaceType("local-floor");
+      await renderer.xr.setSession(session);
+    };
+  });
+}
+
+// En réalité mixte : fond transparent et pas de sol virtuel (on voit la vraie pièce)
+renderer.xr.addEventListener("sessionstart", () => {
+  scene.background = null;
+  sol.visible = false;
+  grille.visible = false;
+  boutonMixte.style.display = "none";
+  aPlacer = true;
+});
+renderer.xr.addEventListener("sessionend", () => {
+  scene.background = new THREE.Color(0x1a1a2e);
+  sol.visible = true;
+  grille.visible = true;
+  boutonMixte.style.display = "";
+  monde.position.set(0, 0, 0);
+  monde.rotation.set(0, 0, 0);
+});
+
+// --- Monde d'ARCH : tous les panneaux, replacés devant toi au début de la session ---
+// (en réalité mixte, l'origine est celle de la pièce, pas celle de ta tête)
+const monde = new THREE.Group();
+scene.add(monde);
+let aPlacer = false;
 
 // --- Lumières ---
 scene.add(new THREE.HemisphereLight(0xffffff, 0x444466, 1.2));
@@ -31,7 +71,8 @@ const sol = new THREE.Mesh(
 );
 sol.rotation.x = -Math.PI / 2;
 scene.add(sol);
-scene.add(new THREE.GridHelper(10, 20, 0x5555aa, 0x333355));
+const grille = new THREE.GridHelper(10, 20, 0x5555aa, 0x333355);
+scene.add(grille);
 
 // --- Avatar : SVG dessiné sur un canvas, utilisé comme texture d'un panneau ---
 const canvasAvatar = document.createElement("canvas");
@@ -45,7 +86,7 @@ const panneauAvatar = new THREE.Mesh(
   new THREE.MeshBasicMaterial({ map: textureAvatar, transparent: true })
 );
 panneauAvatar.position.set(0, 1.6, -1.5); // à 1,5 m devant, à hauteur des yeux, face au joueur
-scene.add(panneauAvatar);
+monde.add(panneauAvatar);
 
 // Redessine le SVG sur le canvas puis met la texture à jour
 function dessinerAvatar(url) {
@@ -88,7 +129,7 @@ const boutonQuitter = new THREE.Mesh(
   new THREE.MeshBasicMaterial({ map: textureBouton, transparent: true })
 );
 boutonQuitter.position.set(0, 1.2, -1.5);
-scene.add(boutonQuitter);
+monde.add(boutonQuitter);
 
 // --- Barre de saisie et clavier AZERTY (avec accents) ---
 let saisie = ""; // texte tapé en VR
@@ -105,7 +146,7 @@ const barreSaisie = new THREE.Mesh(
   new THREE.MeshBasicMaterial({ map: textureBarre, transparent: true })
 );
 barreSaisie.position.set(0, 1.05, -1.5);
-scene.add(barreSaisie);
+monde.add(barreSaisie);
 
 function dessinerBarre() {
   ctxBarre.clearRect(0, 0, 1200, 120);
@@ -150,7 +191,7 @@ const clavier = new THREE.Mesh(
   new THREE.MeshBasicMaterial({ map: textureClavier, transparent: true })
 );
 clavier.position.set(0, 0.69, -1.5);
-scene.add(clavier);
+monde.add(clavier);
 
 let toucheSurvolee = null;
 let boutonSurvole = false;
@@ -262,7 +303,7 @@ const panneauTexte = new THREE.Mesh(
   new THREE.MeshBasicMaterial({ map: textureTexte, transparent: true })
 );
 panneauTexte.position.set(0, 2.1, -1.5);
-scene.add(panneauTexte);
+monde.add(panneauTexte);
 
 // Écrit un texte dans le panneau, avec retour à la ligne automatique
 function afficherTexte(texte) {
@@ -357,7 +398,7 @@ const boutonMicro = new THREE.Mesh(
   new THREE.MeshBasicMaterial({ map: textureMicro, transparent: true })
 );
 boutonMicro.position.set(0.45, 1.2, -1.5);
-scene.add(boutonMicro);
+monde.add(boutonMicro);
 
 // Une phrase entendue : on la transcrit sur le Mac, puis on ne garde que celles qui commencent par « ARCH »
 async function traiterPhrase(wav) {
@@ -397,6 +438,18 @@ lecteurVoix.addEventListener("play", () => ecoute.suspendre(true));
 
 // --- Boucle de rendu (setAnimationLoop est requis pour la VR) ---
 renderer.setAnimationLoop(() => {
+  // Place le monde devant la tête, orienté comme ton regard (une seule fois par session)
+  if (aPlacer && renderer.xr.isPresenting) {
+    const tete = renderer.xr.getCamera();
+    if (tete.position.y > 0.3) {
+      const direction = new THREE.Vector3();
+      tete.getWorldDirection(direction);
+      monde.position.set(tete.position.x, 0, tete.position.z);
+      monde.rotation.y = Math.atan2(-direction.x, -direction.z);
+      monde.updateMatrixWorld(true);
+      aPlacer = false;
+    }
+  }
   // Surbrillance de la touche visée
   let survol = null;
   for (const m of manettes) survol = survol ?? toucheVisee(m);
