@@ -413,7 +413,10 @@ async function traiterPhrase(wav) {
     console.log("Entendu :", texte, "=>", requete);
     if (requete === null) return; // pas adressé à ARCH
     if (requete === "") afficherTexte("Oui ?");
-    else envoyerMessage(requete);
+    else if (/\b(viens|vient|reviens|approche)\b/i.test(requete)) {
+      appelerArch(); // commande de déplacement : pas besoin de passer par Claude
+      afficherTexte("J'arrive !");
+    } else envoyerMessage(requete);
   } catch (e) {
     afficherTexte("Oups, je n'ai pas réussi à t'entendre.");
   }
@@ -569,6 +572,12 @@ let finAttente = 0;
 let cibleArch = null; // { x, z }
 let hauteurCible = 0;
 let dernierControle = 0;
+let ordreViens = false; // « Arch, viens » reçu, à exécuter à la prochaine image
+let versToi = false; // ARCH est en route vers toi
+
+function appelerArch() {
+  ordreViens = true;
+}
 
 function angleVers(actuel, voulu, vitesse) {
   let ecart = ((voulu - actuel + Math.PI) % (2 * Math.PI)) - Math.PI;
@@ -612,6 +621,18 @@ function majArch(temps, dt) {
   }
   if (!archPlace) return;
 
+  // « Arch, viens » : cible à 1 m devant toi, sur la ligne qui va de toi à ARCH
+  if (ordreViens) {
+    ordreViens = false;
+    const ex = arch.position.x - tete.x;
+    const ez = arch.position.z - tete.z;
+    const longueur = Math.hypot(ex, ez) || 1;
+    cibleArch = { x: tete.x + (ex / longueur) * 1, z: tete.z + (ez / longueur) * 1 };
+    etatArch = "marche";
+    versToi = true;
+    console.log("ARCH vient vers toi", cibleArch.x.toFixed(2), cibleArch.z.toFixed(2));
+  }
+
   const versJoueur = Math.atan2(tete.x - arch.position.x, tete.z - arch.position.z) + DECALAGE_FACE;
 
   if (etatArch === "attente") {
@@ -621,6 +642,7 @@ function majArch(temps, dt) {
       cibleArch = choisirCible(tete);
       if (cibleArch) {
         etatArch = "marche";
+        versToi = false;
         console.log("ARCH marche vers", cibleArch.x.toFixed(2), cibleArch.z.toFixed(2));
       } else {
         finAttente = temps + 1000;
@@ -633,7 +655,9 @@ function majArch(temps, dt) {
     const arrete = (raison) => {
       console.log("ARCH s'arrête :", raison);
       etatArch = "attente";
-      finAttente = temps + 1500 + Math.random() * 3000;
+      // Après « viens », il reste près de toi un moment avant de repartir
+      finAttente = temps + (versToi ? 10000 : 1500 + Math.random() * 3000);
+      versToi = false;
     };
     if (distance < 0.1) {
       arrete("arrivé");
