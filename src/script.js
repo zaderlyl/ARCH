@@ -27,10 +27,11 @@ if (navigator.xr) {
     boutonMixte.textContent = "Entrer en réalité mixte";
     boutonMixte.onclick = async () => {
       const session = await navigator.xr.requestSession("immersive-ar", {
-        optionalFeatures: ["local-floor"], // l'origine est au sol
+        optionalFeatures: ["local-floor", "mesh-detection", "plane-detection"], // origine au sol + maillage de la pièce
       });
       renderer.xr.setReferenceSpaceType("local-floor");
       await renderer.xr.setSession(session);
+      console.log("Fonctions XR actives :", (session.enabledFeatures ?? []).join(", "));
     };
   });
 }
@@ -436,8 +437,65 @@ async function basculerMicro() {
 lecteurVoix.addEventListener("play", () => ecoute.suspendre(true));
 ["ended", "pause", "error"].forEach((evt) => lecteurVoix.addEventListener(evt, () => ecoute.suspendre(false)));
 
+// --- Détection de la pièce : maillage fourni par le Quest (sol, murs, meubles, marches) ---
+const AFFICHER_PIECE = true; // test : affiche le maillage en fil de fer
+const couleursPiece = { floor: 0x33ff66, wall: 0x3399ff, ceiling: 0xaaaaaa };
+const materiauxPiece = {};
+function materiauPiece(label) {
+  const couleur = couleursPiece[label] ?? 0xff9933;
+  materiauxPiece[couleur] ??= new THREE.MeshBasicMaterial({ color: couleur, wireframe: true, transparent: true, opacity: 0.5 });
+  return materiauxPiece[couleur];
+}
+const piece = new Map(); // XRMesh -> THREE.Mesh
+let dernierBilan = 0;
+
+function majPiece(frame, temps) {
+  const maillages = frame.detectedMeshes;
+  if (!maillages) return;
+  const ref = renderer.xr.getReferenceSpace();
+  maillages.forEach((xrMesh) => {
+    const pose = frame.getPose(xrMesh.meshSpace, ref);
+    if (!pose) return;
+    let objet = piece.get(xrMesh);
+    if (!objet || objet.userData.modifie !== xrMesh.lastChangedTime) {
+      if (objet) {
+        objet.geometry.dispose();
+      } else {
+        objet = new THREE.Mesh(new THREE.BufferGeometry(), materiauPiece(xrMesh.semanticLabel));
+        objet.matrixAutoUpdate = false;
+        objet.frustumCulled = false;
+        objet.visible = AFFICHER_PIECE;
+        objet.userData.label = xrMesh.semanticLabel ?? "inconnu";
+        scene.add(objet);
+        piece.set(xrMesh, objet);
+      }
+      objet.geometry.setAttribute("position", new THREE.BufferAttribute(xrMesh.vertices, 3));
+      objet.geometry.setIndex(new THREE.BufferAttribute(xrMesh.indices, 1));
+      objet.userData.modifie = xrMesh.lastChangedTime;
+    }
+    objet.matrix.fromArray(pose.transform.matrix);
+    objet.matrixWorldNeedsUpdate = true;
+  });
+  // Retire les maillages disparus
+  for (const [xrMesh, objet] of piece) {
+    if (!maillages.has(xrMesh)) {
+      scene.remove(objet);
+      objet.geometry.dispose();
+      piece.delete(xrMesh);
+    }
+  }
+  // Bilan toutes les 3 s (aide au test)
+  if (temps - dernierBilan > 3000) {
+    dernierBilan = temps;
+    const labels = {};
+    for (const o of piece.values()) labels[o.userData.label] = (labels[o.userData.label] ?? 0) + 1;
+    console.log("Pièce :", piece.size, "maillages", JSON.stringify(labels), "| plans :", frame.detectedPlanes?.size ?? "indisponible");
+  }
+}
+
 // --- Boucle de rendu (setAnimationLoop est requis pour la VR) ---
-renderer.setAnimationLoop(() => {
+renderer.setAnimationLoop((temps, frame) => {
+  if (frame) majPiece(frame, temps);
   // Place le monde devant la tête, orienté comme ton regard (une seule fois par session)
   if (aPlacer && renderer.xr.isPresenting) {
     const tete = renderer.xr.getCamera();
