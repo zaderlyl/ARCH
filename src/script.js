@@ -451,7 +451,7 @@ lecteurVoix.addEventListener("play", () => ecoute.suspendre(true));
 ["ended", "pause", "error"].forEach((evt) => lecteurVoix.addEventListener(evt, () => ecoute.suspendre(false)));
 
 // --- Détection de la pièce : maillage fourni par le Quest (sol, murs, meubles, marches) ---
-const AFFICHER_PIECE = true; // test : affiche le maillage en fil de fer
+const AFFICHER_PIECE = false; // mettre true pour afficher le maillage de la pièce en fil de fer (test)
 const couleursPiece = { floor: 0x33ff66, wall: 0x3399ff, ceiling: 0xaaaaaa };
 const materiauxPiece = {};
 function materiauPiece(label) {
