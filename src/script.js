@@ -17,6 +17,8 @@ renderer.xr.enabled = true; // active WebXR
 document.body.appendChild(renderer.domElement);
 
 // Bouton « Entrer en réalité mixte » : session immersive-ar (passthrough du Quest)
+let espaceBornes = null; // espace « bounded-floor » : donne la limite de jeu
+let zone = null; // limite de jeu dans notre repère : [{ x, z }]
 const boutonMixte = document.createElement("button");
 boutonMixte.style.cssText = "position:absolute;bottom:20px;left:50%;transform:translateX(-50%);padding:12px 24px;font:16px sans-serif;border:1px solid #fff;border-radius:6px;background:rgba(0,0,0,0.6);color:#fff;cursor:pointer";
 boutonMixte.textContent = "Réalité mixte indisponible";
@@ -28,11 +30,19 @@ if (navigator.xr) {
     boutonMixte.textContent = "Entrer en réalité mixte";
     boutonMixte.onclick = async () => {
       const session = await navigator.xr.requestSession("immersive-ar", {
-        optionalFeatures: ["local-floor", "mesh-detection", "plane-detection"], // origine au sol + maillage de la pièce
+        optionalFeatures: ["local-floor", "bounded-floor", "mesh-detection", "plane-detection", "camera-access"], // origine au sol + maillage de la pièce
       });
       renderer.xr.setReferenceSpaceType("local-floor");
       await renderer.xr.setSession(session);
       console.log("Fonctions XR actives :", (session.enabledFeatures ?? []).join(", "));
+      // Zone autorisée : la limite de jeu définie dans le Quest
+      try {
+        espaceBornes = await session.requestReferenceSpace("bounded-floor");
+        console.log("Zone : limite de jeu de", espaceBornes.boundsGeometry.length, "points");
+      } catch (e) {
+        espaceBornes = null;
+        console.log("Zone : limite de jeu indisponible (", e.message, ")");
+      }
     };
   });
 }
@@ -450,6 +460,7 @@ function materiauPiece(label) {
   return materiauxPiece[couleur];
 }
 const piece = new Map(); // XRMesh -> THREE.Mesh
+const plansDetectes = new Map(); // XRPlane -> { label, centre, taille }
 let dernierBilan = 0;
 
 // Nombre de plans détectés par étiquette (porte, fenêtre, mur, sol...)
@@ -489,6 +500,26 @@ function majPiece(frame, temps) {
     objet.matrix.fromArray(pose.transform.matrix);
     objet.matrixWorldNeedsUpdate = true;
   });
+  // Plans détectés (porte, mur, tableau...) : position au centre et étendue
+  const plans = frame.detectedPlanes;
+  if (plans) {
+    plans.forEach((plan) => {
+      const poseP = frame.getPose(plan.planeSpace, ref);
+      if (!poseP) return;
+      let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+      for (const pt of plan.polygon) {
+        minX = Math.min(minX, pt.x); maxX = Math.max(maxX, pt.x);
+        minZ = Math.min(minZ, pt.z); maxZ = Math.max(maxZ, pt.z);
+      }
+      const { x, y, z } = poseP.transform.position;
+      plansDetectes.set(plan, {
+        label: plan.semanticLabel ?? "",
+        centre: new THREE.Vector3(x, y, z),
+        taille: new THREE.Vector3(maxX - minX, 0, maxZ - minZ),
+      });
+    });
+    for (const plan of plansDetectes.keys()) if (!plans.has(plan)) plansDetectes.delete(plan);
+  }
   // Retire les maillages disparus
   for (const [xrMesh, objet] of piece) {
     if (!maillages.has(xrMesh)) {
@@ -539,6 +570,45 @@ new FBXLoader().load("../assets/modeles/robot.fbx", (modele) => {
   console.log("Animations d'ARCH :", Object.keys(actions).join(", "));
   jouerAnimation("Idle");
 }, undefined, (erreur) => console.log("Erreur chargement robot :", erreur?.message ?? erreur));
+
+// --- Zone autorisée : ARCH ne sort pas de la limite de jeu ---
+let derniereZone = 0;
+function majZone(frame, temps) {
+  if (!espaceBornes || temps - derniereZone < 2000) return;
+  derniereZone = temps;
+  const pose = frame.getPose(espaceBornes, renderer.xr.getReferenceSpace());
+  if (!pose) return;
+  const matrice = new THREE.Matrix4().fromArray(pose.transform.matrix);
+  const points = Array.from(espaceBornes.boundsGeometry).map((pt) => {
+    const v = new THREE.Vector3(pt.x, 0, pt.z).applyMatrix4(matrice);
+    return { x: v.x, z: v.z };
+  });
+  const premiere = zone === null && points.length >= 3;
+  zone = points.length >= 3 ? points : null;
+  if (premiere) console.log("Zone : active,", points.length, "points");
+}
+
+function pointDansZone(x, z) {
+  let dedans = false;
+  for (let i = 0, j = zone.length - 1; i < zone.length; j = i++) {
+    const a = zone[i];
+    const b = zone[j];
+    if (a.z > z !== b.z > z && x < ((b.x - a.x) * (z - a.z)) / (b.z - a.z) + a.x) dedans = !dedans;
+  }
+  return dedans;
+}
+const dansZone = (x, z) => zone === null || pointDansZone(x, z);
+
+// Raccourcit un trajet pour qu'il s'arrête au bord de la zone ; null si même le début est hors zone
+function limiterALaZone(depart, cible) {
+  if (dansZone(cible.x, cible.z) || !dansZone(depart.x, depart.z)) return cible;
+  for (let t = 0.95; t >= 0.1; t -= 0.05) {
+    const x = depart.x + (cible.x - depart.x) * t;
+    const z = depart.z + (cible.z - depart.z) * t;
+    if (dansZone(x, z)) return { x, z };
+  }
+  return null;
+}
 
 // --- Promenade d'ARCH sur le sol détecté ---
 const VITESSE_MARCHE = 0.5; // mètres par seconde
@@ -600,22 +670,27 @@ function cardinalDit(texte) {
 
 let versToi = false; // ARCH reste en place un moment après un ordre
 let fileOrdres = []; // actions à exécuter l'une après l'autre
+let arretDemande = false; // « stop » reçu : ARCH reste calme un moment
+let recul = false;
+let deviation = 0; // écart (radians) pris pour contourner un obstacle
+let deviationReste = 0; // distance restante à parcourir avec cet écart (m)
+let essaisContournement = 0; // ARCH marche à reculons (il garde le visage dans le même sens)
 let interruption = false; // un nouvel ordre arrive : on arrête l'action en cours
 let attenteRotation = false; // ARCH est en train de se tourner pour un ordre
 let regard = null; // { angle, jusqua } : direction du regard imposée par un ordre
 
 // Mots français -> étiquettes du scan du Quest
 const OBJETS = [
-  { mots: /\b(ecran|television|tele|moniteur)\b/, etiquette: "screen", nom: "écran" },
-  { mots: /\b(table|bureau)\b/, etiquette: "table", nom: "table" },
-  { mots: /\b(canape|sofa)\b/, etiquette: "couch", nom: "canapé" },
-  { mots: /\blit\b/, etiquette: "bed", nom: "lit" },
-  { mots: /\blampe\b/, etiquette: "lamp", nom: "lampe" },
-  { mots: /\bplante\b/, etiquette: "plant", nom: "plante" },
-  { mots: /\bporte\b/, etiquette: "door frame", nom: "porte" },
-  { mots: /\bfenetre\b/, etiquette: "window frame", nom: "fenêtre" },
-  { mots: /\b(etagere|rangement|meuble)\b/, etiquette: "storage", nom: "rangement" },
-  { mots: /\b(tableau|cadre)\b/, etiquette: "wall art", nom: "tableau" },
+  { mots: /\b(ecran|television|tele|moniteur)\b/, etiquettes: ["screen"], nom: "écran" },
+  { mots: /\b(table|bureau)\b/, etiquettes: ["table"], nom: "table" },
+  { mots: /\b(canape|sofa)\b/, etiquettes: ["couch"], nom: "canapé" },
+  { mots: /\blit\b/, etiquettes: ["bed"], nom: "lit" },
+  { mots: /\blampe\b/, etiquettes: ["lamp"], nom: "lampe" },
+  { mots: /\bplante\b/, etiquettes: ["plant"], nom: "plante" },
+  { mots: /\bporte\b/, etiquettes: ["door frame", "door"], nom: "porte" },
+  { mots: /\bfenetre\b/, etiquettes: ["window frame", "window"], nom: "fenêtre" },
+  { mots: /\b(etagere|rangement|meuble)\b/, etiquettes: ["storage"], nom: "rangement" },
+  { mots: /\b(tableau|cadre)\b/, etiquettes: ["wall art"], nom: "tableau" },
 ];
 
 const NOMBRES = { un: 1, une: 1, deux: 2, trois: 3, quatre: 4, cinq: 5, six: 6, sept: 7, huit: 8, neuf: 9, dix: 10 };
@@ -630,20 +705,26 @@ function distanceDite(texte) {
   return Math.min(valeur * unite, DISTANCE_MAX);
 }
 
-// Objet de la pièce portant l'étiquette, le plus proche d'ARCH : { centre, taille } ou null
-function objetLePlusProche(etiquette) {
+// Objet de la pièce portant l'une des étiquettes, le plus proche d'ARCH : { centre, taille } ou null
+// (le scan donne des maillages : table, écran... et des plans : porte, mur, tableau...)
+function objetLePlusProche(etiquettes) {
   let meilleur = null;
   let meilleureDistance = Infinity;
-  for (const o of piece.values()) {
-    if (o.userData.label !== etiquette) continue;
-    o.updateMatrixWorld(true);
-    const boite = new THREE.Box3().setFromObject(o);
-    const centre = boite.getCenter(new THREE.Vector3());
+  const essayer = (centre, taille) => {
     const d = Math.hypot(centre.x - arch.position.x, centre.z - arch.position.z);
     if (d < meilleureDistance) {
       meilleureDistance = d;
-      meilleur = { centre, taille: boite.getSize(new THREE.Vector3()) };
+      meilleur = { centre, taille };
     }
+  };
+  for (const o of piece.values()) {
+    if (!etiquettes.includes(o.userData.label)) continue;
+    o.updateMatrixWorld(true);
+    const boite = new THREE.Box3().setFromObject(o);
+    essayer(boite.getCenter(new THREE.Vector3()), boite.getSize(new THREE.Vector3()));
+  }
+  for (const plan of plansDetectes.values()) {
+    if (etiquettes.includes(plan.label)) essayer(plan.centre, plan.taille);
   }
   return meilleur;
 }
@@ -652,6 +733,8 @@ function objetLePlusProche(etiquette) {
 function parserSegment(texte) {
   const objet = OBJETS.find((o) => o.mots.test(texte));
   const distance = distanceDite(texte);
+  // Arrêt immédiat
+  if (/\b(stop|stoppe|arrete|arretes|arrete toi|ne bouge plus|bouge plus|pause|attends|attend)\b/.test(texte)) return { type: "stop" };
   const cap = cardinalDit(texte);
   const degres = texte.match(/(\d+)\s*degres?/);
   const angleDit = degres ? (parseInt(degres[1], 10) * Math.PI) / 180 : Math.PI / 2;
@@ -671,7 +754,7 @@ function parserSegment(texte) {
     return null;
   }
   if (/\b(viens|reviens|approche)\b/.test(texte)) return { type: "venir", distance: distance ?? 1 };
-  if (/\b(recule|reculer)\b/.test(texte)) return { type: "marcher", distance: -(distance ?? 1) };
+  if (/\b(recule|recules|reculer|en arriere)\b/.test(texte)) return { type: "reculer", distance: distance ?? 1 };
   if (/\b(avance|avances|avancer|marche|marches)\b/.test(texte)) return { type: "marcher", distance: distance ?? 1 };
   if (/\b(va|vas|vais|aller|allez|rends|dirige|deplace)\b/.test(texte)) {
     if (objet) return { type: "aller", objet };
@@ -694,9 +777,9 @@ function donnerOrdres(phrase) {
   for (const segment of segments) {
     const action = parserSegment(segment);
     if (!action) continue;
-    if (action.objet && !objetLePlusProche(action.objet.etiquette)) {
+    if (action.objet && !objetLePlusProche(action.objet.etiquettes)) {
       afficherTexte(`Je ne détecte aucun objet « ${action.objet.nom} » dans la pièce.`);
-      console.log("Ordre : aucun objet", action.objet.etiquette, "détecté");
+      console.log("Ordre : aucun objet", action.objet.etiquettes.join("/"), "détecté");
       continue;
     }
     actions.push(action);
@@ -704,6 +787,14 @@ function donnerOrdres(phrase) {
   if (actions.length === 0) return false;
   fileOrdres = actions;
   interruption = true;
+  if (actions[0].type === "stop") {
+    // Stop : ARCH s'arrête sur place, abandonne la file et reste calme un moment
+    fileOrdres = [];
+    arretDemande = true;
+    afficherTexte("D'accord, je m'arrête.");
+    console.log("Ordres : stop");
+    return true;
+  }
   console.log("Ordres :", actions.map((a) => a.type + (a.distance ? " " + a.distance : "")).join(" > "));
   afficherTexte(actions[0].type === "venir" ? "J'arrive !" : "D'accord !");
   return true;
@@ -713,7 +804,15 @@ function donnerOrdres(phrase) {
 function demarrerAction(action, temps, tete) {
   finAttente = temps + 10000; // après ses ordres, il reste en place un moment
   const dirRegard = arch.rotation.y - DECALAGE_FACE;
+  recul = false;
   switch (action.type) {
+    case "reculer":
+      cibleArch = {
+        x: arch.position.x - Math.sin(dirRegard) * action.distance,
+        z: arch.position.z - Math.cos(dirRegard) * action.distance,
+      };
+      recul = true;
+      break;
     case "marcher":
       if (action.vecteur) {
         // Marche vers un point cardinal
@@ -733,10 +832,10 @@ function demarrerAction(action, temps, tete) {
       attenteRotation = true;
       return;
     case "aller": {
-      const o = objetLePlusProche(action.objet.etiquette);
+      const o = objetLePlusProche(action.objet.etiquettes);
       if (!o) return;
       // Point du sol à 0,5 m du bord de l'objet, du côté d'ARCH
-      const rayon = Math.max(o.taille.x, o.taille.z) / 2 + 0.5;
+      const rayon = Math.min(Math.max(o.taille.x, o.taille.z) / 2, 1) + 0.5;
       const dx = arch.position.x - o.centre.x;
       const dz = arch.position.z - o.centre.z;
       const longueur = Math.hypot(dx, dz) || 1;
@@ -765,7 +864,7 @@ function demarrerAction(action, temps, tete) {
       attenteRotation = true;
       return;
     case "regarderObjet": {
-      const o = objetLePlusProche(action.objet.etiquette);
+      const o = objetLePlusProche(action.objet.etiquettes);
       if (!o) return;
       const angle = Math.atan2(o.centre.x - arch.position.x, o.centre.z - arch.position.z) + DECALAGE_FACE;
       regard = { angle, jusqua: temps + 15000 };
@@ -776,7 +875,17 @@ function demarrerAction(action, temps, tete) {
       regard = null;
       return;
   }
-  // Les actions de déplacement : ARCH se met en marche
+  // Les actions de déplacement : on ne sort pas de la zone, puis ARCH se met en marche
+  const limitee = limiterALaZone(arch.position, cibleArch);
+  if (!limitee) {
+    afficherTexte("C'est en dehors de ma zone.");
+    console.log("Ordre refusé : hors zone");
+    return;
+  }
+  if (limitee !== cibleArch) afficherTexte("Je vais jusqu'au bord de ma zone.");
+  cibleArch = limitee;
+  deviation = 0;
+  essaisContournement = 0;
   regard = null;
   etatArch = "marche";
   versToi = true;
@@ -806,11 +915,27 @@ function choisirCible(tete) {
     const z = arch.position.z + Math.cos(angle) * rayon;
     const distanceJoueur = Math.hypot(x - tete.x, z - tete.z);
     if (distanceJoueur < 0.8 || distanceJoueur > 3.5) continue;
+    if (!dansZone(x, z)) continue;
     const y = hauteurSol(x, z, arch.position.y + 1);
     if (y === null || Math.abs(y - arch.position.y) > 1) continue;
     return { x, z };
   }
   return null;
+}
+
+// Hauteur du sol si la voie est libre dans cette direction (0,2 m devant), sinon null
+function voieLibre(angle) {
+  const dirX = Math.sin(angle);
+  const dirZ = Math.cos(angle);
+  const { x, y, z } = arch.position;
+  if (obstacleDevant(x, y, z, dirX, dirZ, 0.3)) return null;
+  const ax = x + dirX * 0.2;
+  const az = z + dirZ * 0.2;
+  // Interdit de sortir de la zone (sauf s'il est déjà dehors : il peut alors rentrer)
+  if (dansZone(x, z) && !dansZone(ax, az)) return null;
+  const sol = hauteurSol(ax, az, y + MARCHE_MAX + 0.1);
+  if (sol === null || Math.abs(sol - y) > MARCHE_MAX) return null;
+  return sol;
 }
 
 function majArch(temps, dt) {
@@ -838,7 +963,9 @@ function majArch(temps, dt) {
     interruption = false;
     attenteRotation = false;
     etatArch = "attente";
-    finAttente = 0;
+    recul = false;
+    finAttente = arretDemande ? temps + 15000 : 0;
+    arretDemande = false;
   }
 
   const versJoueur = Math.atan2(tete.x - arch.position.x, tete.z - arch.position.z) + DECALAGE_FACE;
@@ -859,6 +986,8 @@ function majArch(temps, dt) {
         etatArch = "marche";
         versToi = false;
         regard = null;
+        deviation = 0;
+        essaisContournement = 0;
         console.log("ARCH marche vers", cibleArch.x.toFixed(2), cibleArch.z.toFixed(2));
       } else {
         finAttente = temps + 1000;
@@ -874,33 +1003,53 @@ function majArch(temps, dt) {
       // Après « viens », il reste près de toi un moment avant de repartir
       finAttente = temps + (versToi ? 10000 : 1500 + Math.random() * 3000);
       versToi = false;
+      recul = false;
+      deviation = 0;
     };
     if (distance < 0.1) {
       arrete("arrivé");
     } else {
       jouerAnimation("Walking");
-      const dirX = dx / distance;
-      const dirZ = dz / distance;
-      arch.rotation.y = angleVers(arch.rotation.y, Math.atan2(dirX, dirZ) + DECALAGE_FACE, 8 * dt);
-      // Contrôle du terrain devant (10 fois par seconde) : mur, meuble, trou ou marche trop haute
+      if (actions.Walking) actions.Walking.timeScale = recul ? -1 : 1; // à reculons : animation à l'envers
+      const cap = Math.atan2(dx, dz); // direction directe vers la cible
+      // Contrôle du terrain devant (10 fois par seconde) : mur, meuble, trou, marche haute, bord de la zone
       if (temps - dernierControle > 100) {
         dernierControle = temps;
-        const ax = arch.position.x + dirX * 0.2;
-        const az = arch.position.z + dirZ * 0.2;
-        if (obstacleDevant(arch.position.x, arch.position.y, arch.position.z, dirX, dirZ, 0.3)) {
-          arrete("obstacle");
-          return;
+        const y = voieLibre(cap + deviation);
+        if (y !== null) {
+          hauteurCible = y;
+          if (deviationReste <= 0) deviation = 0;
+        } else {
+          // Route barrée : on essaie de partir de côté, de plus en plus fort
+          let trouve = false;
+          for (const delta of [0.52, -0.52, 1.05, -1.05, 1.57, -1.57, 2.1, -2.1]) {
+            const yAlt = voieLibre(cap + delta);
+            if (yAlt !== null) {
+              deviation = delta;
+              deviationReste = 0.6;
+              hauteurCible = yAlt;
+              trouve = true;
+              break;
+            }
+          }
+          essaisContournement++;
+          if (!trouve || essaisContournement > 12) {
+            arrete("bloqué");
+            return;
+          }
         }
-        const y = hauteurSol(ax, az, arch.position.y + MARCHE_MAX + 0.1);
-        if (y === null || Math.abs(y - arch.position.y) > MARCHE_MAX) {
-          arrete("terrain infranchissable");
-          return;
-        }
-        hauteurCible = y;
       }
+      const angle = cap + deviation;
+      const dirX = Math.sin(angle);
+      const dirZ = Math.cos(angle);
+      if (!recul) arch.rotation.y = angleVers(arch.rotation.y, angle + DECALAGE_FACE, 8 * dt);
       const pas = Math.min(VITESSE_MARCHE * dt, distance);
       arch.position.x += dirX * pas;
       arch.position.z += dirZ * pas;
+      if (deviation !== 0) {
+        deviationReste -= pas;
+        if (deviationReste <= 0) deviation = 0;
+      }
     }
   }
   // La hauteur suit le sol en douceur (montée de marches)
@@ -978,11 +1127,31 @@ function majBoussole(temps) {
   textureBoussole.needsUpdate = true;
 }
 
+// --- Test de la caméra du casque (WebXR camera-access) ---
+let testCameraFait = false;
+function testerCamera(frame) {
+  const session = renderer.xr.getSession();
+  const actif = (session?.enabledFeatures ?? []).includes("camera-access");
+  const pose = frame.getViewerPose(renderer.xr.getReferenceSpace());
+  if (!pose) return; // on réessaie à l'image suivante
+  testCameraFait = true;
+  console.log("Caméra : fonction active =", actif);
+  pose.views.forEach((vue, i) => {
+    const camera = vue.camera;
+    console.log("Caméra : vue", i, camera ? `image ${camera.width}x${camera.height}` : "aucune image");
+  });
+  console.log("Caméra : XRWebGLBinding.getCameraImage =", typeof XRWebGLBinding !== "undefined" && "getCameraImage" in XRWebGLBinding.prototype);
+}
+renderer.xr.addEventListener("sessionstart", () => { testCameraFait = false; });
+renderer.xr.addEventListener("sessionend", () => { espaceBornes = null; zone = null; });
+
 // --- Boucle de rendu (setAnimationLoop est requis pour la VR) ---
 renderer.setAnimationLoop((temps, frame) => {
   if (frame) majPiece(frame, temps);
   majArch(temps, Math.min(horloge.getDelta(), 0.1));
+  if (frame) majZone(frame, temps);
   majBoussole(temps);
+  if (frame && !testCameraFait) testerCamera(frame);
   // Place le monde devant la tête, orienté comme ton regard (une seule fois par session)
   if (aPlacer && renderer.xr.isPresenting) {
     const tete = renderer.xr.getCamera();
