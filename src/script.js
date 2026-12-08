@@ -413,9 +413,8 @@ async function traiterPhrase(wav) {
     console.log("Entendu :", texte, "=>", requete);
     if (requete === null) return; // pas adressé à ARCH
     if (requete === "") afficherTexte("Oui ?");
-    else if (/\b(viens|vient|reviens|approche)\b/i.test(requete)) {
-      appelerArch(); // commande de déplacement : pas besoin de passer par Claude
-      afficherTexte("J'arrive !");
+    else if (donnerOrdres(requete)) {
+      // ordre de déplacement ou de regard : traité sans passer par Claude
     } else envoyerMessage(requete);
   } catch (e) {
     afficherTexte("Oups, je n'ai pas réussi à t'entendre.");
@@ -452,6 +451,16 @@ function materiauPiece(label) {
 }
 const piece = new Map(); // XRMesh -> THREE.Mesh
 let dernierBilan = 0;
+
+// Nombre de plans détectés par étiquette (porte, fenêtre, mur, sol...)
+function etiquettesPlans(frame) {
+  const compte = {};
+  frame.detectedPlanes?.forEach((plan) => {
+    const nom = plan.semanticLabel ?? "sans étiquette";
+    compte[nom] = (compte[nom] ?? 0) + 1;
+  });
+  return compte;
+}
 
 function majPiece(frame, temps) {
   const maillages = frame.detectedMeshes;
@@ -493,7 +502,7 @@ function majPiece(frame, temps) {
     dernierBilan = temps;
     const labels = {};
     for (const o of piece.values()) labels[o.userData.label] = (labels[o.userData.label] ?? 0) + 1;
-    console.log("Pièce :", piece.size, "maillages", JSON.stringify(labels), "| plans :", frame.detectedPlanes?.size ?? "indisponible");
+    console.log("Pièce :", piece.size, "maillages", JSON.stringify(labels), "| plans :", JSON.stringify(etiquettesPlans(frame)));
   }
 }
 
@@ -572,11 +581,214 @@ let finAttente = 0;
 let cibleArch = null; // { x, z }
 let hauteurCible = 0;
 let dernierControle = 0;
-let ordreViens = false; // « Arch, viens » reçu, à exécuter à la prochaine image
-let versToi = false; // ARCH est en route vers toi
+let nord = { x: 0, z: -1 }; // direction du nord (fixée au démarrage de la session)
 
-function appelerArch() {
-  ordreViens = true;
+// Vecteurs des points cardinaux : le nord est devant toi au démarrage, l'est est à ta droite
+function vecteurCardinal(nom) {
+  const est = { x: -nord.z, z: nord.x };
+  if (nom === "nord") return { x: nord.x, z: nord.z };
+  if (nom === "sud") return { x: -nord.x, z: -nord.z };
+  if (nom === "est") return est;
+  return { x: -est.x, z: -est.z }; // ouest
+}
+
+// Point cardinal dit dans la phrase (« vers le nord », « à l'est ») ou null
+function cardinalDit(texte) {
+  const m = texte.match(/\b(nord|sud|ouest)\b/) ?? (/\b(?:vers|au|a|direction)\s+(?:le\s+|l\s+)?est\b/.test(texte) ? ["", "est"] : null);
+  return m ? vecteurCardinal(m[1]) : null;
+}
+
+let versToi = false; // ARCH reste en place un moment après un ordre
+let fileOrdres = []; // actions à exécuter l'une après l'autre
+let interruption = false; // un nouvel ordre arrive : on arrête l'action en cours
+let attenteRotation = false; // ARCH est en train de se tourner pour un ordre
+let regard = null; // { angle, jusqua } : direction du regard imposée par un ordre
+
+// Mots français -> étiquettes du scan du Quest
+const OBJETS = [
+  { mots: /\b(ecran|television|tele|moniteur)\b/, etiquette: "screen", nom: "écran" },
+  { mots: /\b(table|bureau)\b/, etiquette: "table", nom: "table" },
+  { mots: /\b(canape|sofa)\b/, etiquette: "couch", nom: "canapé" },
+  { mots: /\blit\b/, etiquette: "bed", nom: "lit" },
+  { mots: /\blampe\b/, etiquette: "lamp", nom: "lampe" },
+  { mots: /\bplante\b/, etiquette: "plant", nom: "plante" },
+  { mots: /\bporte\b/, etiquette: "door frame", nom: "porte" },
+  { mots: /\bfenetre\b/, etiquette: "window frame", nom: "fenêtre" },
+  { mots: /\b(etagere|rangement|meuble)\b/, etiquette: "storage", nom: "rangement" },
+  { mots: /\b(tableau|cadre)\b/, etiquette: "wall art", nom: "tableau" },
+];
+
+const NOMBRES = { un: 1, une: 1, deux: 2, trois: 3, quatre: 4, cinq: 5, six: 6, sept: 7, huit: 8, neuf: 9, dix: 10 };
+const DISTANCE_MAX = 10; // mètres
+
+// Distance dite dans la phrase : « 2 mètres », « deux mètres », « 50 centimètres », « demi mètre », « 3 pas »
+function distanceDite(texte) {
+  const m = texte.match(/(demi|\d+(?:[.,]\d+)?|un|une|deux|trois|quatre|cinq|six|sept|huit|neuf|dix)\s*(?:de\s+)?(metres?|m|centimetres?|cm|pas)\b/);
+  if (!m) return null;
+  const valeur = m[1] === "demi" ? 0.5 : (NOMBRES[m[1]] ?? parseFloat(m[1].replace(",", ".")));
+  const unite = m[2].startsWith("c") ? 0.01 : m[2] === "pas" ? 0.5 : 1;
+  return Math.min(valeur * unite, DISTANCE_MAX);
+}
+
+// Objet de la pièce portant l'étiquette, le plus proche d'ARCH : { centre, taille } ou null
+function objetLePlusProche(etiquette) {
+  let meilleur = null;
+  let meilleureDistance = Infinity;
+  for (const o of piece.values()) {
+    if (o.userData.label !== etiquette) continue;
+    o.updateMatrixWorld(true);
+    const boite = new THREE.Box3().setFromObject(o);
+    const centre = boite.getCenter(new THREE.Vector3());
+    const d = Math.hypot(centre.x - arch.position.x, centre.z - arch.position.z);
+    if (d < meilleureDistance) {
+      meilleureDistance = d;
+      meilleur = { centre, taille: boite.getSize(new THREE.Vector3()) };
+    }
+  }
+  return meilleur;
+}
+
+// Transforme un morceau de phrase en action, ou null s'il n'est pas compris
+function parserSegment(texte) {
+  const objet = OBJETS.find((o) => o.mots.test(texte));
+  const distance = distanceDite(texte);
+  const cap = cardinalDit(texte);
+  const degres = texte.match(/(\d+)\s*degres?/);
+  const angleDit = degres ? (parseInt(degres[1], 10) * Math.PI) / 180 : Math.PI / 2;
+  if (/\b(demi tour|retourne toi)\b/.test(texte)) return { type: "tourner", angle: Math.PI };
+  if (/\bquart de tour\b/.test(texte)) return { type: "tourner", angle: /\bdroite\b/.test(texte) ? -Math.PI / 2 : Math.PI / 2 };
+  if (cap && /\b(regarde|regardes|tourne|tournes|oriente)\b/.test(texte)) return { type: "cap", vecteur: cap };
+  if (cap && /\b(avance|avances|marche|marches|va|vas|vais|aller|allez|deplace)\b/.test(texte)) {
+    return { type: "marcher", vecteur: cap, distance: distance ?? 2 };
+  }
+  if (/\b(regarde|regardes|tourne|tournes)\b/.test(texte)) {
+    if (/\b(derriere|arriere)\b/.test(texte)) return { type: "tourner", angle: Math.PI };
+    if (/\bgauche\b/.test(texte)) return { type: "tourner", angle: angleDit };
+    if (/\bdroite\b/.test(texte)) return { type: "tourner", angle: -angleDit };
+    if (/\bmoi\b/.test(texte)) return { type: "regarderJoueur" };
+    if (objet) return { type: "regarderObjet", objet };
+    if (/\btourne/.test(texte)) return { type: "tourner", angle: Math.PI };
+    return null;
+  }
+  if (/\b(viens|reviens|approche)\b/.test(texte)) return { type: "venir", distance: distance ?? 1 };
+  if (/\b(recule|reculer)\b/.test(texte)) return { type: "marcher", distance: -(distance ?? 1) };
+  if (/\b(avance|avances|avancer|marche|marches)\b/.test(texte)) return { type: "marcher", distance: distance ?? 1 };
+  if (/\b(va|vas|vais|aller|allez|rends|dirige|deplace)\b/.test(texte)) {
+    if (objet) return { type: "aller", objet };
+    if (distance !== null && /\bdevant moi\b/.test(texte)) return { type: "devantMoi", distance };
+    if (distance !== null && /\bde moi\b/.test(texte)) return { type: "venir", distance };
+    if (distance !== null) return { type: "marcher", distance };
+  }
+  return null;
+}
+
+// « Arch, avance de 2 mètres puis tourne à gauche » : renvoie true si la phrase contient des ordres
+function donnerOrdres(phrase) {
+  const texte = phrase
+    .normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase()
+    .replace(/[-']/g, " ");
+  const segments = texte.split(
+    /\b(?:et\s+)?(?:puis|ensuite|apres ca|apres)\b|\bet\s+(?=(?:avance|recule|tourne|regarde|va|vas|viens|marche|fais)\b)/,
+  );
+  const actions = [];
+  for (const segment of segments) {
+    const action = parserSegment(segment);
+    if (!action) continue;
+    if (action.objet && !objetLePlusProche(action.objet.etiquette)) {
+      afficherTexte(`Je ne détecte aucun objet « ${action.objet.nom} » dans la pièce.`);
+      console.log("Ordre : aucun objet", action.objet.etiquette, "détecté");
+      continue;
+    }
+    actions.push(action);
+  }
+  if (actions.length === 0) return false;
+  fileOrdres = actions;
+  interruption = true;
+  console.log("Ordres :", actions.map((a) => a.type + (a.distance ? " " + a.distance : "")).join(" > "));
+  afficherTexte(actions[0].type === "venir" ? "J'arrive !" : "D'accord !");
+  return true;
+}
+
+// Lance une action de la file (appelée quand ARCH est libre)
+function demarrerAction(action, temps, tete) {
+  finAttente = temps + 10000; // après ses ordres, il reste en place un moment
+  const dirRegard = arch.rotation.y - DECALAGE_FACE;
+  switch (action.type) {
+    case "marcher":
+      if (action.vecteur) {
+        // Marche vers un point cardinal
+        cibleArch = {
+          x: arch.position.x + action.vecteur.x * action.distance,
+          z: arch.position.z + action.vecteur.z * action.distance,
+        };
+      } else {
+        cibleArch = {
+          x: arch.position.x + Math.sin(dirRegard) * action.distance,
+          z: arch.position.z + Math.cos(dirRegard) * action.distance,
+        };
+      }
+      break;
+    case "cap":
+      regard = { angle: Math.atan2(action.vecteur.x, action.vecteur.z) + DECALAGE_FACE, jusqua: temps + 15000 };
+      attenteRotation = true;
+      return;
+    case "aller": {
+      const o = objetLePlusProche(action.objet.etiquette);
+      if (!o) return;
+      // Point du sol à 0,5 m du bord de l'objet, du côté d'ARCH
+      const rayon = Math.max(o.taille.x, o.taille.z) / 2 + 0.5;
+      const dx = arch.position.x - o.centre.x;
+      const dz = arch.position.z - o.centre.z;
+      const longueur = Math.hypot(dx, dz) || 1;
+      cibleArch = { x: o.centre.x + (dx / longueur) * rayon, z: o.centre.z + (dz / longueur) * rayon };
+      break;
+    }
+    case "venir": {
+      // Sur la ligne qui va de toi à ARCH, à la distance demandée de toi
+      const ex = arch.position.x - tete.x;
+      const ez = arch.position.z - tete.z;
+      const longueur = Math.hypot(ex, ez) || 1;
+      cibleArch = { x: tete.x + (ex / longueur) * action.distance, z: tete.z + (ez / longueur) * action.distance };
+      break;
+    }
+    case "devantMoi": {
+      const regardJoueur = renderer.xr.getCamera().getWorldDirection(new THREE.Vector3());
+      const longueur = Math.hypot(regardJoueur.x, regardJoueur.z) || 1;
+      cibleArch = {
+        x: tete.x + (regardJoueur.x / longueur) * action.distance,
+        z: tete.z + (regardJoueur.z / longueur) * action.distance,
+      };
+      break;
+    }
+    case "tourner":
+      regard = { angle: arch.rotation.y + action.angle, jusqua: temps + 15000 };
+      attenteRotation = true;
+      return;
+    case "regarderObjet": {
+      const o = objetLePlusProche(action.objet.etiquette);
+      if (!o) return;
+      const angle = Math.atan2(o.centre.x - arch.position.x, o.centre.z - arch.position.z) + DECALAGE_FACE;
+      regard = { angle, jusqua: temps + 15000 };
+      attenteRotation = true;
+      return;
+    }
+    case "regarderJoueur":
+      regard = null;
+      return;
+  }
+  // Les actions de déplacement : ARCH se met en marche
+  regard = null;
+  etatArch = "marche";
+  versToi = true;
+  console.log("ARCH exécute", action.type, cibleArch.x.toFixed(2), cibleArch.z.toFixed(2));
+}
+
+// Écart (toujours positif, en radians) entre deux angles
+function ecartAngle(a, b) {
+  let d = (a - b) % (2 * Math.PI);
+  if (d > Math.PI) d -= 2 * Math.PI;
+  if (d < -Math.PI) d += 2 * Math.PI;
+  return Math.abs(d);
 }
 
 function angleVers(actuel, voulu, vitesse) {
@@ -621,28 +833,32 @@ function majArch(temps, dt) {
   }
   if (!archPlace) return;
 
-  // « Arch, viens » : cible à 1 m devant toi, sur la ligne qui va de toi à ARCH
-  if (ordreViens) {
-    ordreViens = false;
-    const ex = arch.position.x - tete.x;
-    const ez = arch.position.z - tete.z;
-    const longueur = Math.hypot(ex, ez) || 1;
-    cibleArch = { x: tete.x + (ex / longueur) * 1, z: tete.z + (ez / longueur) * 1 };
-    etatArch = "marche";
-    versToi = true;
-    console.log("ARCH vient vers toi", cibleArch.x.toFixed(2), cibleArch.z.toFixed(2));
+  // Un nouvel ordre arrive : ARCH interrompt ce qu'il faisait
+  if (interruption) {
+    interruption = false;
+    attenteRotation = false;
+    etatArch = "attente";
+    finAttente = 0;
   }
 
   const versJoueur = Math.atan2(tete.x - arch.position.x, tete.z - arch.position.z) + DECALAGE_FACE;
 
   if (etatArch === "attente") {
     jouerAnimation("Idle");
-    arch.rotation.y = angleVers(arch.rotation.y, versJoueur, 4 * dt);
-    if (temps > finAttente) {
+    // Il regarde dans la direction ordonnée, sinon vers toi
+    const angleVoulu = regard && temps < regard.jusqua ? regard.angle : versJoueur;
+    arch.rotation.y = angleVers(arch.rotation.y, angleVoulu, 5 * dt);
+    if (attenteRotation && ecartAngle(angleVoulu, arch.rotation.y) < 0.1) {
+      attenteRotation = false;
+    }
+    if (!attenteRotation && fileOrdres.length) {
+      demarrerAction(fileOrdres.shift(), temps, tete);
+    } else if (!attenteRotation && temps > finAttente) {
       cibleArch = choisirCible(tete);
       if (cibleArch) {
         etatArch = "marche";
         versToi = false;
+        regard = null;
         console.log("ARCH marche vers", cibleArch.x.toFixed(2), cibleArch.z.toFixed(2));
       } else {
         finAttente = temps + 1000;
@@ -691,10 +907,82 @@ function majArch(temps, dt) {
   arch.position.y += (hauteurCible - arch.position.y) * Math.min(1, 10 * dt);
 }
 
+// --- Boussole : panneau à gauche du visage ---
+// Les lettres N E S O tournent avec ton regard ; en haut, la direction où tu regardes ;
+// le triangle orange indique où regarde ARCH.
+const canvasBoussole = document.createElement("canvas");
+canvasBoussole.width = canvasBoussole.height = 256;
+const ctxBoussole = canvasBoussole.getContext("2d");
+const textureBoussole = new THREE.CanvasTexture(canvasBoussole);
+textureBoussole.colorSpace = THREE.SRGBColorSpace;
+const boussole = new THREE.Mesh(
+  new THREE.PlaneGeometry(0.3, 0.3),
+  new THREE.MeshBasicMaterial({ map: textureBoussole, transparent: true })
+);
+boussole.position.set(-0.45, 1.2, -1.5);
+monde.add(boussole);
+
+// Cap (radians, 0 = nord, positif vers l'est) d'un vecteur du sol
+function capDe(x, z) {
+  const est = vecteurCardinal("est");
+  return Math.atan2(x * est.x + z * est.z, x * nord.x + z * nord.z);
+}
+
+let derniereBoussole = 0;
+function majBoussole(temps) {
+  if (temps - derniereBoussole < 200) return;
+  derniereBoussole = temps;
+  const regardJoueur = (renderer.xr.isPresenting ? renderer.xr.getCamera() : camera).getWorldDirection(new THREE.Vector3());
+  const capJoueur = capDe(regardJoueur.x, regardJoueur.z);
+  const capArch = capDe(Math.sin(arch.rotation.y - DECALAGE_FACE), Math.cos(arch.rotation.y - DECALAGE_FACE));
+  const c = ctxBoussole;
+  const centre = 128;
+  const rayon = 92;
+  c.clearRect(0, 0, 256, 256);
+  c.fillStyle = "rgba(10, 10, 30, 0.75)";
+  c.beginPath();
+  c.arc(centre, centre, 120, 0, Math.PI * 2);
+  c.fill();
+  c.strokeStyle = "#8888cc";
+  c.lineWidth = 3;
+  c.stroke();
+  // Lettres cardinales
+  c.font = "bold 34px sans-serif";
+  c.textAlign = "center";
+  c.textBaseline = "middle";
+  [["N", 0, "#ff5555"], ["E", Math.PI / 2, "#ffffff"], ["S", Math.PI, "#ffffff"], ["O", -Math.PI / 2, "#ffffff"]].forEach(([lettre, cap, couleur]) => {
+    const phi = cap - capJoueur;
+    c.fillStyle = couleur;
+    c.fillText(lettre, centre + Math.sin(phi) * rayon, centre - Math.cos(phi) * rayon);
+  });
+  // Ton regard : repère fixe en haut
+  c.fillStyle = "#ffffff";
+  c.beginPath();
+  c.moveTo(centre, 8);
+  c.lineTo(centre - 10, 28);
+  c.lineTo(centre + 10, 28);
+  c.fill();
+  // Direction d'ARCH
+  const phiArch = capArch - capJoueur;
+  c.save();
+  c.translate(centre, centre);
+  c.rotate(phiArch);
+  c.fillStyle = "#ff9933";
+  c.beginPath();
+  c.moveTo(0, -52);
+  c.lineTo(-16, 18);
+  c.lineTo(16, 18);
+  c.closePath();
+  c.fill();
+  c.restore();
+  textureBoussole.needsUpdate = true;
+}
+
 // --- Boucle de rendu (setAnimationLoop est requis pour la VR) ---
 renderer.setAnimationLoop((temps, frame) => {
   if (frame) majPiece(frame, temps);
   majArch(temps, Math.min(horloge.getDelta(), 0.1));
+  majBoussole(temps);
   // Place le monde devant la tête, orienté comme ton regard (une seule fois par session)
   if (aPlacer && renderer.xr.isPresenting) {
     const tete = renderer.xr.getCamera();
@@ -704,6 +992,9 @@ renderer.setAnimationLoop((temps, frame) => {
       monde.position.set(tete.position.x, 0, tete.position.z);
       monde.rotation.y = Math.atan2(-direction.x, -direction.z);
       monde.updateMatrixWorld(true);
+      // Le nord est la direction de ton regard à l'entrée en réalité mixte
+      const norme = Math.hypot(direction.x, direction.z) || 1;
+      nord = { x: direction.x / norme, z: direction.z / norme };
       aPlacer = false;
     }
   }
