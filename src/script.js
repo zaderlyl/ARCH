@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { FBXLoader } from "three/addons/loaders/FBXLoader.js";
 import { creerEcoute, extraireRequete } from "./micro.js";
 
 // --- Scène, caméra, rendu ---
@@ -443,7 +444,7 @@ const couleursPiece = { floor: 0x33ff66, wall: 0x3399ff, ceiling: 0xaaaaaa };
 const materiauxPiece = {};
 function materiauPiece(label) {
   const couleur = couleursPiece[label] ?? 0xff9933;
-  materiauxPiece[couleur] ??= new THREE.MeshBasicMaterial({ color: couleur, wireframe: true, transparent: true, opacity: 0.5 });
+  materiauxPiece[couleur] ??= new THREE.MeshBasicMaterial({ color: couleur, wireframe: true, transparent: true, opacity: 0.5, side: THREE.DoubleSide });
   return materiauxPiece[couleur];
 }
 const piece = new Map(); // XRMesh -> THREE.Mesh
@@ -493,9 +494,80 @@ function majPiece(frame, temps) {
   }
 }
 
+// --- ARCH : robot 3D animé (Quaternius, CC0) posé sur le sol détecté, tourné vers toi ---
+const TAILLE_ARCH = 0.5; // hauteur en mètres
+const DECALAGE_FACE = 0; // ajuster (en radians) si le robot ne regarde pas dans la bonne direction
+const arch = new THREE.Group(); // l'origine est aux pieds
+arch.position.set(0, 0, -2);
+scene.add(arch);
+
+let mixeur = null;
+const actions = {}; // animations par nom court : Idle, Walking, Wave...
+let actionCourante = null;
+
+function jouerAnimation(nom) {
+  const suivante = actions[nom];
+  if (!suivante || suivante === actionCourante) return;
+  suivante.reset().fadeIn(0.25).play();
+  actionCourante?.fadeOut(0.25);
+  actionCourante = suivante;
+}
+
+new FBXLoader().load("../assets/modeles/robot.fbx", (modele) => {
+  // Met le modèle à la bonne taille, pieds à l'origine
+  const boite = new THREE.Box3().setFromObject(modele);
+  const echelle = TAILLE_ARCH / (boite.max.y - boite.min.y);
+  modele.scale.setScalar(echelle);
+  modele.position.y = -boite.min.y * echelle;
+  arch.add(modele);
+  mixeur = new THREE.AnimationMixer(modele);
+  for (const clip of modele.animations) {
+    actions[clip.name.split("_").pop()] = mixeur.clipAction(clip);
+  }
+  console.log("Animations d'ARCH :", Object.keys(actions).join(", "));
+  jouerAnimation("Idle");
+}, undefined, (erreur) => console.log("Erreur chargement robot :", erreur?.message ?? erreur));
+
+// Hauteur du sol sous un point : rayon vers le bas sur le maillage (hors plafond)
+const rayonSol = new THREE.Raycaster();
+function hauteurSol(x, z, yDepart) {
+  const cibles = [...piece.values()].filter((o) => o.userData.label !== "ceiling");
+  if (cibles.length === 0) return null;
+  cibles.forEach((o) => o.updateMatrixWorld(true));
+  rayonSol.set(new THREE.Vector3(x, yDepart, z), new THREE.Vector3(0, -1, 0));
+  const sols = cibles.filter((o) => o.userData.label === "floor");
+  const touches = rayonSol.intersectObjects(sols.length ? sols : cibles, false);
+  return touches.length ? touches[0].point.y : null;
+}
+
+const horloge = new THREE.Clock();
+let archPlace = false;
+let derniereHauteur = 0;
+function majArch(temps) {
+  const tete = renderer.xr.isPresenting ? renderer.xr.getCamera().position : camera.position;
+  // Au début de la session : ARCH apparaît à 2 m devant toi, dans le monde placé devant la tête
+  if (renderer.xr.isPresenting && !archPlace && !aPlacer) {
+    const devant = monde.localToWorld(new THREE.Vector3(0, 0, -2));
+    arch.position.x = devant.x;
+    arch.position.z = devant.z;
+    archPlace = true;
+  }
+  if (!renderer.xr.isPresenting) archPlace = false;
+  // Colle ARCH au sol (recalcul 2 fois par seconde)
+  if (temps - derniereHauteur > 500) {
+    derniereHauteur = temps;
+    const y = hauteurSol(arch.position.x, arch.position.z, tete.y);
+    if (y !== null) arch.position.y = y;
+  }
+  // Fait face à toi (tourne seulement autour de l'axe vertical)
+  arch.rotation.y = Math.atan2(tete.x - arch.position.x, tete.z - arch.position.z) + DECALAGE_FACE;
+  mixeur?.update(horloge.getDelta());
+}
+
 // --- Boucle de rendu (setAnimationLoop est requis pour la VR) ---
 renderer.setAnimationLoop((temps, frame) => {
   if (frame) majPiece(frame, temps);
+  majArch(temps);
   // Place le monde devant la tête, orienté comme ton regard (une seule fois par session)
   if (aPlacer && renderer.xr.isPresenting) {
     const tete = renderer.xr.getCamera();
